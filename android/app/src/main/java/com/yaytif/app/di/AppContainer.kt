@@ -12,6 +12,7 @@ import com.yaytif.app.data.repository.SponsoredAlertRepository
 import com.yaytif.app.data.repository.WalletRepository
 import com.yaytif.app.permissions.AndroidPermissionStatusChecker
 import com.yaytif.app.permissions.PermissionChecker
+import com.yaytif.app.ui.wallet.WalletViewModel
 import com.yaytif.app.worker.YaytifWorkerFactory
 
 class AppContainer(context: Context) {
@@ -47,6 +48,11 @@ class AppContainer(context: Context) {
     )
 
     val permissionChecker: PermissionChecker = AndroidPermissionStatusChecker(appContext)
+
+    val walletViewModelFactory: WalletViewModel.Factory = WalletViewModel.Factory(
+        walletRepository = walletRepository,
+        preferencesStore = preferencesRepository
+    )
 
     val workerFactory: YaytifWorkerFactory = YaytifWorkerFactory(
         sponsoredAlertRepository = sponsoredAlertRepository,
