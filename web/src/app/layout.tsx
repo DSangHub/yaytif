@@ -1,17 +1,9 @@
 import type { Metadata } from 'next';
 import { cookies } from 'next/headers';
-import { Sora } from 'next/font/google';
 import type { ReactNode } from 'react';
 import { LOCALE_COOKIE } from '@/lib/i18n/constants';
 import { getDictionary, getLocaleDir, resolveLocale } from '@/lib/i18n';
 import './globals.css';
-
-const sora = Sora({
-  subsets: ['latin'],
-  variable: '--font-yaytif',
-  display: 'swap',
-  weight: ['400', '600', '700'],
-});
 
 export async function generateMetadata(): Promise<Metadata> {
   const jar = await cookies();
@@ -30,7 +22,19 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const dir = getLocaleDir(locale);
 
   return (
-    <html lang={locale} dir={dir} className={sora.variable}>
+    <html lang={locale} dir={dir}>
+      <head>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link
+          rel="preconnect"
+          href="https://fonts.gstatic.com"
+          crossOrigin="anonymous"
+        />
+        <link
+          href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700&display=swap"
+          rel="stylesheet"
+        />
+      </head>
       <body className="min-h-screen font-sans antialiased">{children}</body>
     </html>
   );

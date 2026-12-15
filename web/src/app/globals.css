@@ -10,8 +10,8 @@
 }
 
 @theme inline {
-  --font-sans: var(--font-yaytif), "Segoe UI", ui-sans-serif, system-ui, sans-serif;
-  --font-display: var(--font-yaytif), "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Sora", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Sora", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
 }
 
 body {
