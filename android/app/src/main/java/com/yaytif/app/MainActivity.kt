@@ -17,6 +17,7 @@ import com.yaytif.app.ui.navigation.YaytifApp
 import com.yaytif.app.ui.onboarding.OnboardingViewModel
 import com.yaytif.app.ui.state.YaytifViewModel
 import com.yaytif.app.ui.theme.YaytifTheme
+import com.yaytif.app.ui.wallet.WalletViewModel
 import com.yaytif.app.worker.SponsoredAlertSyncWorker
 
 class MainActivity : AppCompatActivity() {
@@ -56,6 +57,10 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private val walletViewModel: WalletViewModel by viewModels {
+        (application as YaytifApplication).appContainer.walletViewModelFactory
+    }
+
     private val postNotificationsPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
@@ -72,6 +77,7 @@ class MainActivity : AppCompatActivity() {
                 YaytifApp(
                     viewModel = viewModel,
                     onboardingViewModel = onboardingViewModel,
+                    walletViewModel = walletViewModel,
                     onApplyAppLocale = { localeTag ->
                         AppCompatDelegate.setApplicationLocales(
                             LocaleListCompat.forLanguageTags(localeTag)

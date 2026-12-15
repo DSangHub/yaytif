@@ -30,11 +30,13 @@ import com.yaytif.app.ui.screens.SettingsScreen
 import com.yaytif.app.ui.screens.VaultScreen
 import com.yaytif.app.ui.screens.WalletScreen
 import com.yaytif.app.ui.state.YaytifViewModel
+import com.yaytif.app.ui.wallet.WalletViewModel
 
 @Composable
 fun YaytifApp(
     viewModel: YaytifViewModel,
     onboardingViewModel: OnboardingViewModel,
+    walletViewModel: WalletViewModel,
     onApplyAppLocale: (String) -> Unit,
     onOpenNotificationListenerSettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
@@ -80,7 +82,7 @@ fun YaytifApp(
     val vaultApps by viewModel.vaultApps.collectAsStateWithLifecycle()
     val unreadVaultCount by viewModel.unreadVaultCount.collectAsStateWithLifecycle()
     val isSyncingAlerts by viewModel.isSyncingAlerts.collectAsStateWithLifecycle()
-    val walletState by viewModel.walletState.collectAsStateWithLifecycle()
+    val walletState by walletViewModel.uiState.collectAsStateWithLifecycle()
     val permissionStatus by viewModel.permissionStatus.collectAsStateWithLifecycle()
 
     Scaffold(
@@ -176,9 +178,16 @@ fun YaytifApp(
             composable(YaytifDestination.Wallet.route) {
                 WalletScreen(
                     walletState = walletState,
-                    countryCode = preferences.countryCode,
-                    currencyCode = preferences.currency,
-                    onSubmitPayout = viewModel::submitPayout
+                    onRefresh = walletViewModel::refresh,
+                    onSelectTab = walletViewModel::selectTab,
+                    onSelectRail = walletViewModel::selectRail,
+                    onDestinationChange = walletViewModel::onDestinationChange,
+                    onAmountChange = walletViewModel::onAmountChange,
+                    onApplyQuickAmount = walletViewModel::applyQuickAmount,
+                    onRequestConfirmation = walletViewModel::requestConfirmation,
+                    onDismissConfirmation = walletViewModel::dismissConfirmation,
+                    onConfirmSubmitPayout = walletViewModel::confirmAndSubmitPayout,
+                    onLoadMoreLedger = walletViewModel::loadMoreLedger
                 )
             }
             composable(YaytifDestination.Settings.route) {

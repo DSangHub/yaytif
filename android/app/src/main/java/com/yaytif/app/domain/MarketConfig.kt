@@ -16,7 +16,8 @@ data class MarketProfile(
     val callingCode: String,
     val defaultLocaleTag: String,
     val supportedRails: List<PayoutRailDto>,
-    val minimumPayoutAmount: BigDecimal
+    val minimumPayoutAmount: BigDecimal,
+    val dailyAttentionCap: BigDecimal = BigDecimal("10.00")
 )
 
 object MarketConfig {
@@ -63,7 +64,8 @@ object MarketConfig {
             callingCode = "+55",
             defaultLocaleTag = "pt-BR",
             supportedRails = listOf(PayoutRailDto.PIX, PayoutRailDto.MERCADO_PAGO, PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("5.00")
+            minimumPayoutAmount = BigDecimal("5.00"),
+            dailyAttentionCap = BigDecimal("10.00")
         ),
         MarketProfile(
             countryCode = "CO",
@@ -72,7 +74,8 @@ object MarketConfig {
             callingCode = "+57",
             defaultLocaleTag = "es",
             supportedRails = listOf(PayoutRailDto.MERCADO_PAGO, PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("5000.00")
+            minimumPayoutAmount = BigDecimal("5000.00"),
+            dailyAttentionCap = BigDecimal("15000.00")
         ),
         MarketProfile(
             countryCode = "AR",
@@ -81,7 +84,8 @@ object MarketConfig {
             callingCode = "+54",
             defaultLocaleTag = "es",
             supportedRails = listOf(PayoutRailDto.MERCADO_PAGO, PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("1000.00")
+            minimumPayoutAmount = BigDecimal("1000.00"),
+            dailyAttentionCap = BigDecimal("5000.00")
         ),
         MarketProfile(
             countryCode = "CL",
@@ -90,7 +94,8 @@ object MarketConfig {
             callingCode = "+56",
             defaultLocaleTag = "es",
             supportedRails = listOf(PayoutRailDto.MERCADO_PAGO, PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("1000.00")
+            minimumPayoutAmount = BigDecimal("1000.00"),
+            dailyAttentionCap = BigDecimal("4000.00")
         ),
         MarketProfile(
             countryCode = "NG",
@@ -99,7 +104,8 @@ object MarketConfig {
             callingCode = "+234",
             defaultLocaleTag = "en",
             supportedRails = listOf(PayoutRailDto.PAYSTACK_OPAY, PayoutRailDto.AIRTIME, PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("500.00")
+            minimumPayoutAmount = BigDecimal("500.00"),
+            dailyAttentionCap = BigDecimal("2500.00")
         ),
         MarketProfile(
             countryCode = "KE",
@@ -108,7 +114,8 @@ object MarketConfig {
             callingCode = "+254",
             defaultLocaleTag = "sw",
             supportedRails = listOf(PayoutRailDto.MPESA, PayoutRailDto.AIRTIME, PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("100.00")
+            minimumPayoutAmount = BigDecimal("100.00"),
+            dailyAttentionCap = BigDecimal("250.00")
         ),
         MarketProfile(
             countryCode = "GH",
@@ -117,7 +124,8 @@ object MarketConfig {
             callingCode = "+233",
             defaultLocaleTag = "en",
             supportedRails = listOf(PayoutRailDto.AIRTIME, PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("10.00")
+            minimumPayoutAmount = BigDecimal("10.00"),
+            dailyAttentionCap = BigDecimal("30.00")
         ),
         MarketProfile(
             countryCode = "ZA",
@@ -126,7 +134,8 @@ object MarketConfig {
             callingCode = "+27",
             defaultLocaleTag = "en",
             supportedRails = listOf(PayoutRailDto.AIRTIME, PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("20.00")
+            minimumPayoutAmount = BigDecimal("20.00"),
+            dailyAttentionCap = BigDecimal("40.00")
         ),
         MarketProfile(
             countryCode = "TZ",
@@ -135,7 +144,8 @@ object MarketConfig {
             callingCode = "+255",
             defaultLocaleTag = "sw",
             supportedRails = listOf(PayoutRailDto.MPESA, PayoutRailDto.AIRTIME, PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("2000.00")
+            minimumPayoutAmount = BigDecimal("2000.00"),
+            dailyAttentionCap = BigDecimal("5000.00")
         ),
         MarketProfile(
             countryCode = "US",
@@ -144,7 +154,8 @@ object MarketConfig {
             callingCode = "+1",
             defaultLocaleTag = "en",
             supportedRails = listOf(PayoutRailDto.PAYPAL),
-            minimumPayoutAmount = BigDecimal("1.00")
+            minimumPayoutAmount = BigDecimal("1.00"),
+            dailyAttentionCap = BigDecimal("10.00")
         )
     )
 
@@ -155,6 +166,11 @@ object MarketConfig {
 
     fun marketForCountry(countryCode: String): MarketProfile {
         return SUPPORTED_MARKETS.firstOrNull { it.countryCode.equals(countryCode, ignoreCase = true) }
+            ?: SUPPORTED_MARKETS.last()
+    }
+
+    fun marketForCurrency(currencyCode: String): MarketProfile {
+        return SUPPORTED_MARKETS.firstOrNull { it.currency.equals(currencyCode, ignoreCase = true) }
             ?: SUPPORTED_MARKETS.last()
     }
 
