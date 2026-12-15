@@ -1,1 +1,69 @@
 @import "tailwindcss";
+
+:root {
+  --yaytif-ink: #07131f;
+  --yaytif-panel: #0d2133;
+  --yaytif-emerald: #34d399;
+  --yaytif-mint: #a7f3d0;
+  --yaytif-sand: #f0fdf4;
+  --yaytif-glow: rgba(16, 185, 129, 0.18);
+}
+
+@theme inline {
+  --font-sans: var(--font-yaytif), "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-yaytif), "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+}
+
+body {
+  min-height: 100vh;
+  color: var(--yaytif-sand);
+  background:
+    radial-gradient(1200px 600px at 10% -10%, var(--yaytif-glow), transparent 60%),
+    radial-gradient(900px 500px at 90% 0%, rgba(45, 212, 191, 0.12), transparent 55%),
+    linear-gradient(165deg, #041018 0%, var(--yaytif-ink) 42%, #0a1a27 100%);
+  background-attachment: fixed;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes drift {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(0, -8px, 0);
+  }
+}
+
+.animate-rise {
+  animation: rise-in 0.7s ease-out both;
+}
+
+.animate-rise-delay {
+  animation: rise-in 0.8s ease-out 0.12s both;
+}
+
+.animate-drift {
+  animation: drift 5s ease-in-out infinite alternate;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rise,
+  .animate-rise-delay,
+  .animate-drift {
+    animation: none;
+  }
+}
