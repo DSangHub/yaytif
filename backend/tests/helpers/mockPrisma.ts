@@ -1218,6 +1218,59 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
         store.interceptedMessages.set(created.id, created);
         return cloneInterceptedMessage(created);
       },
+      upsert: async (args: {
+        where: {
+          channel_externalId: {
+            channel: ChannelType;
+            externalId: string;
+          };
+        };
+        create: {
+          userId: string;
+          channel: ChannelType;
+          externalId: string;
+          sender: string;
+          subject?: string | null;
+          snippet: string;
+          color?: UrgencyColor;
+          receivedAt?: Date;
+          expiresAt?: Date | null;
+        };
+        update: {
+          sender?: string;
+          subject?: string | null;
+          snippet?: string;
+        };
+      }) => {
+        const store = getStore();
+        const compound = args.where.channel_externalId;
+        for (const message of store.interceptedMessages.values()) {
+          if (message.channel === compound.channel && message.externalId === compound.externalId) {
+            const updated: InterceptedMessage = {
+              ...message,
+              sender: args.update.sender ?? message.sender,
+              subject: args.update.subject !== undefined ? args.update.subject : message.subject,
+              snippet: args.update.snippet ?? message.snippet,
+            };
+            store.interceptedMessages.set(updated.id, updated);
+            return cloneInterceptedMessage(updated);
+          }
+        }
+        const created: InterceptedMessage = {
+          id: randomUUID(),
+          userId: args.create.userId,
+          channel: args.create.channel,
+          externalId: args.create.externalId,
+          sender: args.create.sender,
+          subject: args.create.subject ?? null,
+          snippet: args.create.snippet,
+          color: args.create.color ?? UrgencyColor.BLUE,
+          receivedAt: args.create.receivedAt ?? nextTimestamp(),
+          expiresAt: args.create.expiresAt === undefined ? null : args.create.expiresAt,
+        };
+        store.interceptedMessages.set(created.id, created);
+        return cloneInterceptedMessage(created);
+      },
       deleteMany: async (args: {
         where?: { channel?: ChannelType; expiresAt?: unknown; userId?: string };
       }) => {

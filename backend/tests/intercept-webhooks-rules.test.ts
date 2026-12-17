@@ -4,8 +4,11 @@ import { ChannelType, UrgencyColor } from '@prisma/client';
 import { buildApp } from '../src/app.js';
 import { decryptSecret } from '../src/lib/tokenCrypto.js';
 import {
+  classifyMessage,
   DEFAULT_BLUE_AUTO_DELETE_MINS,
+  DEFAULT_TIMERS_MINS,
   DEFAULT_URGENCY_COLOR,
+  EMPTY_TWIML,
   startExpirySweeper,
   sweepExpiredMessages,
 } from '../src/routes/intercept.js';
@@ -135,7 +138,7 @@ describe('Intercept webhooks, urgency rules, unified feed, and expiry sweeper', 
         userId: user.id,
         matchKeyword: 'otp',
         color: UrgencyColor.RED,
-        priorityOrder: 10,
+        priorityOrder: 1,
       },
     });
     expect(createRes.statusCode).toBe(201);
@@ -145,8 +148,20 @@ describe('Intercept webhooks, urgency rules, unified feed, and expiry sweeper', 
       matchKeyword: 'otp',
       color: UrgencyColor.RED,
       autoDeleteMins: null,
-      priorityOrder: 10,
+      priorityOrder: 1,
     });
+
+    const amberRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/rules',
+      payload: {
+        userId: user.id,
+        matchSender: '@chase.com',
+        color: UrgencyColor.AMBER,
+      },
+    });
+    expect(amberRes.statusCode).toBe(201);
+    expect(amberRes.json().autoDeleteMins).toBeNull();
 
     const blueRes = await app.inject({
       method: 'POST',
@@ -158,14 +173,14 @@ describe('Intercept webhooks, urgency rules, unified feed, and expiry sweeper', 
       },
     });
     expect(blueRes.statusCode).toBe(201);
-    expect(blueRes.json().autoDeleteMins).toBe(DEFAULT_BLUE_AUTO_DELETE_MINS);
+    expect(blueRes.json().autoDeleteMins).toBeNull();
 
     const listRes = await app.inject({
       method: 'GET',
       url: `/api/v1/rules?userId=${user.id}`,
     });
     expect(listRes.statusCode).toBe(200);
-    expect(listRes.json().count).toBe(2);
+    expect(listRes.json().count).toBe(3);
     expect(listRes.json().rules[0].id).toBe(created.id);
 
     const getRes = await app.inject({
@@ -255,7 +270,7 @@ describe('Intercept webhooks, urgency rules, unified feed, and expiry sweeper', 
       payload: formBody,
     });
     expect(firstRes.statusCode).toBe(200);
-    expect(firstRes.body).toBe('<Response></Response>');
+    expect(firstRes.body).toBe(EMPTY_TWIML);
     expect(mock.state.interceptedMessages.size).toBe(1);
 
     const stored = [...mock.state.interceptedMessages.values()][0];
@@ -280,6 +295,7 @@ describe('Intercept webhooks, urgency rules, unified feed, and expiry sweeper', 
       },
     });
     expect(duplicateRes.statusCode).toBe(200);
+    expect(duplicateRes.body).toBe(EMPTY_TWIML);
     expect(mock.state.interceptedMessages.size).toBe(1);
 
     const invalidRes = await app.inject({
@@ -306,10 +322,92 @@ describe('Intercept webhooks, urgency rules, unified feed, and expiry sweeper', 
       },
     });
     expect(res.statusCode).toBe(200);
+    expect(res.body).toBe(EMPTY_TWIML);
     expect(mock.state.interceptedMessages.size).toBe(0);
   });
 
-  it('decodes Gmail Pub/Sub push payloads, stores snippet feed items, and advances historyId', async () => {
+  it('truncates Twilio snippet to 280 characters', async () => {
+    const mock = createMockPrisma();
+    const user = mock.seedUser();
+    mock.seedConnectedAccount({
+      userId: user.id,
+      channel: ChannelType.SMS_TWILIO,
+      address: '+15551234567',
+    });
+    app = await buildApp({ env: createTestEnv(), prisma: mock.prisma });
+
+    const body = `${'x'.repeat(280)}TAIL`;
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/webhooks/sms/twilio',
+      payload: {
+        MessageSid: 'SMlong',
+        From: '+15559876543',
+        To: '+15551234567',
+        Body: body,
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toBe(EMPTY_TWIML);
+    const stored = [...mock.state.interceptedMessages.values()][0];
+    expect(stored?.snippet).toBe('x'.repeat(280));
+    expect(stored?.color).toBe(UrgencyColor.BLUE);
+    expect(stored?.expiresAt).not.toBeNull();
+    expect(stored!.expiresAt!.getTime() - stored!.receivedAt.getTime()).toBe(
+      DEFAULT_BLUE_AUTO_DELETE_MINS * 60_000,
+    );
+  });
+
+  it('classifies by sender OR keyword and applies DEFAULT_TIMERS_MINS', async () => {
+    const fixedNow = new Date('2026-12-16T18:30:00.000Z');
+    const mock = createMockPrisma(() => fixedNow);
+    const user = mock.seedUser();
+    mock.seedUrgencyRule({
+      userId: user.id,
+      matchSender: '@chase.com',
+      matchKeyword: 'otp',
+      color: UrgencyColor.AMBER,
+      priorityOrder: 5,
+      autoDeleteMins: null,
+    });
+    mock.seedUrgencyRule({
+      userId: user.id,
+      matchKeyword: 'sale',
+      color: UrgencyColor.GREEN,
+      priorityOrder: 20,
+      autoDeleteMins: null,
+    });
+
+    const senderHit = await classifyMessage(
+      mock.prisma,
+      user.id,
+      'alerts@chase.com',
+      'hello world',
+      fixedNow,
+    );
+    expect(senderHit.color).toBe(UrgencyColor.AMBER);
+    expect(senderHit.expiresAt?.toISOString()).toBe('2026-12-17T18:30:00.000Z');
+
+    const keywordHit = await classifyMessage(
+      mock.prisma,
+      user.id,
+      'promo@shop.com',
+      'Summer SALE today',
+      fixedNow,
+    );
+    expect(keywordHit.color).toBe(UrgencyColor.GREEN);
+    expect(keywordHit.expiresAt?.getTime()).toBe(
+      fixedNow.getTime() + DEFAULT_TIMERS_MINS[UrgencyColor.GREEN]! * 60_000,
+    );
+
+    const unmatched = await classifyMessage(mock.prisma, user.id, 'friend', 'hi', fixedNow);
+    expect(unmatched.color).toBe(UrgencyColor.BLUE);
+    expect(unmatched.expiresAt?.getTime()).toBe(
+      fixedNow.getTime() + DEFAULT_TIMERS_MINS[UrgencyColor.BLUE]! * 60_000,
+    );
+  });
+
+  it('acks Gmail Pub/Sub immediately, updates historyId, and returns queued', async () => {
     const fixedNow = new Date('2026-12-16T19:00:00.000Z');
     const mock = createMockPrisma(() => fixedNow);
     const user = mock.seedUser();
@@ -350,22 +448,27 @@ describe('Intercept webhooks, urgency rules, unified feed, and expiry sweeper', 
       },
     });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({
-      status: 'accepted',
-      idempotent: false,
-    });
-
-    const stored = [...mock.state.interceptedMessages.values()][0];
-    expect(stored).toMatchObject({
-      channel: ChannelType.EMAIL_GMAIL,
-      externalId: 'gmail-msg-1',
-      sender: 'billing@vendor.com',
-      subject: 'Invoice overdue',
-      snippet: 'Please pay invoice 441',
-      color: UrgencyColor.AMBER,
-    });
-    expect(stored?.expiresAt?.toISOString()).toBe('2026-12-16T21:00:00.000Z');
+    expect(res.json()).toEqual({ queued: true });
+    expect(mock.state.interceptedMessages.size).toBe(0);
     expect(mock.state.connectedAccounts.get(account.id)?.watchHistoryId).toBe('998877');
+
+    const missingDataRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/webhooks/email/gmail',
+      payload: { message: { messageId: 'pubsub-missing' } },
+    });
+    expect(missingDataRes.statusCode).toBe(204);
+
+    const unknownMailboxRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/webhooks/email/gmail',
+      payload: {
+        message: {
+          data: encodeGmailPush({ emailAddress: 'nobody@example.com', historyId: '2' }),
+        },
+      },
+    });
+    expect(unknownMailboxRes.statusCode).toBe(204);
 
     const invalidRes = await app.inject({
       method: 'POST',
@@ -689,6 +792,37 @@ describe('Intercept webhooks, urgency rules, unified feed, and expiry sweeper', 
       },
     });
     expect(gmailOkRes.statusCode).toBe(200);
-    expect(mock.state.interceptedMessages.size).toBe(1);
+    expect(gmailOkRes.json()).toEqual({ queued: true });
+    expect(mock.state.connectedAccounts.size).toBe(1);
+  });
+
+  it('returns at most 100 unexpired messages ordered by receivedAt desc', async () => {
+    const fixedNow = new Date('2026-12-16T22:00:00.000Z');
+    const mock = createMockPrisma(() => fixedNow);
+    const user = mock.seedUser();
+    for (let index = 0; index < 101; index += 1) {
+      mock.seedInterceptedMessage({
+        userId: user.id,
+        channel: ChannelType.SMS_TWILIO,
+        externalId: `sms-${index}`,
+        receivedAt: new Date(fixedNow.getTime() - index * 1000),
+        expiresAt: new Date(fixedNow.getTime() + 60_000),
+      });
+    }
+    app = await buildApp({
+      env: createTestEnv(),
+      prisma: mock.prisma,
+      now: () => fixedNow,
+    });
+
+    const feedRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/messages?userId=${user.id}`,
+    });
+    expect(feedRes.statusCode).toBe(200);
+    const feed = feedRes.json();
+    expect(feed.messages).toHaveLength(100);
+    expect(feed.messages[0].externalId).toBe('sms-0');
+    expect(feed.messages[99].externalId).toBe('sms-99');
   });
 });

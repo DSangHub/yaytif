@@ -16,13 +16,23 @@ import {
   serializeInterceptedMessage,
   serializeUrgencyRule,
 } from '../lib/serializers.js';
-import { encryptSecret, TokenEncryptionError } from '../lib/tokenCrypto.js';
+import { fetchGmailHistoryMessages } from '../lib/gmailHistory.js';
+import { decryptSecret, encryptSecret, TokenEncryptionError } from '../lib/tokenCrypto.js';
 import { emptyQuerySchema, parseInput, uuidSchema } from '../lib/validation.js';
 import type { RouteContext } from './context.js';
 
 export const EXPIRY_SWEEP_INTERVAL_MS = 60_000;
 export const DEFAULT_BLUE_AUTO_DELETE_MINS = 60;
 export const DEFAULT_URGENCY_COLOR = UrgencyColor.BLUE;
+export const SMS_SNIPPET_MAX_LENGTH = 280;
+export const EMPTY_TWIML = '<Response/>';
+
+export const DEFAULT_TIMERS_MINS: Record<UrgencyColor, number | null> = {
+  [UrgencyColor.RED]: null,
+  [UrgencyColor.AMBER]: 1440,
+  [UrgencyColor.GREEN]: 360,
+  [UrgencyColor.BLUE]: 60,
+};
 
 const MIN_AUTO_DELETE_MINS = 1;
 const MAX_AUTO_DELETE_MINS = 30 * 24 * 60;
@@ -126,7 +136,7 @@ const listMessagesQuerySchema = z
     userId: uuidSchema,
     channel: channelSchema.optional(),
     cursor: uuidSchema.optional(),
-    limit: z.coerce.number().int().min(1).max(100).optional().default(50),
+    limit: z.coerce.number().int().min(1).max(100).optional().default(100),
   })
   .strict();
 
@@ -253,10 +263,7 @@ export function normalizeAccountAddress(channel: ChannelType, value: string): st
 }
 
 export function defaultAutoDeleteMins(color: UrgencyColor): number | null {
-  if (color === UrgencyColor.BLUE) {
-    return DEFAULT_BLUE_AUTO_DELETE_MINS;
-  }
-  return null;
+  return DEFAULT_TIMERS_MINS[color];
 }
 
 function decodeBase64Utf8(value: string): string {
@@ -375,35 +382,49 @@ function encryptOptionalToken(
 
 export function ruleMatchesMessage(
   rule: Pick<UrgencyRule, 'matchSender' | 'matchKeyword'>,
-  message: { sender: string; subject: string | null; snippet: string },
+  message: { sender: string; text: string },
 ): boolean {
   const senderNeedle = rule.matchSender?.trim().toLowerCase() ?? '';
   const keywordNeedle = rule.matchKeyword?.trim().toLowerCase() ?? '';
-  if (senderNeedle.length === 0 && keywordNeedle.length === 0) {
-    return false;
-  }
-
-  const sender = message.sender.toLowerCase();
-  const subject = (message.subject ?? '').toLowerCase();
-  const snippet = message.snippet.toLowerCase();
-
-  if (senderNeedle.length > 0 && !sender.includes(senderNeedle)) {
-    return false;
-  }
-  if (keywordNeedle.length > 0) {
-    const haystack = `${sender} ${subject} ${snippet}`;
-    if (!haystack.includes(keywordNeedle)) {
-      return false;
-    }
-  }
-  return true;
+  const senderHit =
+    senderNeedle.length > 0 && message.sender.toLowerCase().includes(senderNeedle);
+  const keywordHit =
+    keywordNeedle.length > 0 && message.text.toLowerCase().includes(keywordNeedle);
+  return senderHit || keywordHit;
 }
 
-function selectMatchingRule(
-  rules: UrgencyRule[],
-  message: { sender: string; subject: string | null; snippet: string },
-): UrgencyRule | undefined {
-  return rules.find((rule) => ruleMatchesMessage(rule, message));
+export interface ClassifiedMessage {
+  color: UrgencyColor;
+  expiresAt: Date | null;
+  matchedRuleId: string | null;
+}
+
+export async function classifyMessage(
+  prisma: PrismaClient,
+  userId: string,
+  sender: string,
+  text: string,
+  now: Date,
+): Promise<ClassifiedMessage> {
+  const rules = await prisma.urgencyRule.findMany({
+    where: { userId },
+    orderBy: [{ priorityOrder: 'asc' }],
+  });
+  const matched = rules.find((rule) => ruleMatchesMessage(rule, { sender, text }));
+  if (matched === undefined) {
+    return {
+      color: DEFAULT_URGENCY_COLOR,
+      expiresAt: computeExpiresAt(now, DEFAULT_TIMERS_MINS[UrgencyColor.BLUE]),
+      matchedRuleId: null,
+    };
+  }
+
+  const mins = matched.autoDeleteMins ?? DEFAULT_TIMERS_MINS[matched.color];
+  return {
+    color: matched.color,
+    expiresAt: computeExpiresAt(now, mins),
+    matchedRuleId: matched.id,
+  };
 }
 
 async function requireUser(prisma: PrismaClient, userId: string): Promise<void> {
@@ -431,7 +452,7 @@ interface PersistInterceptedMessageResult {
 }
 
 function computeExpiresAt(receivedAt: Date, autoDeleteMins: number | null): Date | null {
-  if (autoDeleteMins === null) {
+  if (!autoDeleteMins) {
     return null;
   }
   return new Date(receivedAt.getTime() + autoDeleteMins * 60_000);
@@ -441,6 +462,7 @@ async function persistInterceptedMessage(
   prisma: PrismaClient,
   input: PersistInterceptedMessageInput,
 ): Promise<PersistInterceptedMessageResult> {
+  const classifiedText = `${input.subject ?? ''} ${input.snippet}`.trim();
   return prisma.$transaction(async (tx) => {
     const existing = await tx.interceptedMessage.findUnique({
       where: {
@@ -450,39 +472,40 @@ async function persistInterceptedMessage(
         },
       },
     });
-    if (existing) {
-      return { message: existing, idempotent: true };
-    }
-
-    const rules = await tx.urgencyRule.findMany({
-      where: { userId: input.account.userId },
-      orderBy: [{ priorityOrder: 'asc' }, { id: 'asc' }],
-    });
-    const matched = selectMatchingRule(rules, {
-      sender: input.sender,
-      subject: input.subject,
-      snippet: input.snippet,
-    });
-    const color = matched?.color ?? DEFAULT_URGENCY_COLOR;
-    const autoDeleteMins =
-      matched === undefined ? DEFAULT_BLUE_AUTO_DELETE_MINS : matched.autoDeleteMins;
-    const expiresAt = computeExpiresAt(input.receivedAt, autoDeleteMins);
+    const classified = await classifyMessage(
+      tx as unknown as PrismaClient,
+      input.account.userId,
+      input.sender,
+      classifiedText.length > 0 ? classifiedText : input.snippet,
+      input.receivedAt,
+    );
 
     try {
-      const created = await tx.interceptedMessage.create({
-        data: {
+      const message = await tx.interceptedMessage.upsert({
+        where: {
+          channel_externalId: {
+            channel: input.account.channel,
+            externalId: input.externalId,
+          },
+        },
+        create: {
           userId: input.account.userId,
           channel: input.account.channel,
           externalId: input.externalId,
           sender: input.sender,
           subject: input.subject,
           snippet: input.snippet,
-          color,
+          color: classified.color,
           receivedAt: input.receivedAt,
-          expiresAt,
+          expiresAt: classified.expiresAt,
+        },
+        update: {
+          sender: input.sender,
+          subject: input.subject,
+          snippet: input.snippet,
         },
       });
-      return { message: created, idempotent: false };
+      return { message, idempotent: existing !== null };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         const raced = await tx.interceptedMessage.findUnique({
@@ -715,16 +738,13 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
     const body = parseInput(createRuleBodySchema, request.body);
     await requireUser(ctx.prisma, body.userId);
 
-    const autoDeleteMins =
-      body.autoDeleteMins !== undefined ? body.autoDeleteMins : defaultAutoDeleteMins(body.color);
-
     const rule = await ctx.prisma.urgencyRule.create({
       data: {
         userId: body.userId,
         matchSender: body.matchSender ?? null,
         matchKeyword: body.matchKeyword ?? null,
         color: body.color,
-        autoDeleteMins,
+        autoDeleteMins: body.autoDeleteMins === undefined ? null : body.autoDeleteMins,
         priorityOrder: body.priorityOrder,
       },
     });
@@ -856,8 +876,8 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
     const nextCursor = hasMore && lastMessage !== undefined ? lastMessage.id : null;
 
     return reply.code(200).send({
-      userId: query.userId,
       messages: messages.map(serializeInterceptedMessage),
+      userId: query.userId,
       count: messages.length,
       nextCursor,
     });
@@ -875,20 +895,19 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
     const to = normalizePhoneNumber(body.To);
     const account = await findConnectedAccount(ctx.prisma, ChannelType.SMS_TWILIO, to);
     if (!account) {
-      return reply.code(200).type('text/xml; charset=utf-8').send('<Response></Response>');
+      return reply.code(200).type('text/xml; charset=utf-8').send(EMPTY_TWIML);
     }
 
-    const persisted = await persistInterceptedMessage(ctx.prisma, {
+    await persistInterceptedMessage(ctx.prisma, {
       account,
       externalId: body.MessageSid,
       sender: normalizePhoneNumber(body.From),
       subject: null,
-      snippet: body.Body,
+      snippet: body.Body.slice(0, SMS_SNIPPET_MAX_LENGTH),
       receivedAt: ctx.now(),
     });
 
-    reply.header('X-Yaytif-Message-Id', persisted.message.id);
-    return reply.code(200).type('text/xml; charset=utf-8').send('<Response></Response>');
+    return reply.code(200).type('text/xml; charset=utf-8').send(EMPTY_TWIML);
   });
 
   app.post('/webhooks/email/gmail', async (request, reply) => {
@@ -906,6 +925,15 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
       }
     }
 
+    const rawBody =
+      typeof request.body === 'object' && request.body !== null
+        ? (request.body as { message?: { data?: unknown } })
+        : undefined;
+    const rawData = rawBody?.message?.data;
+    if (typeof rawData !== 'string' || rawData.trim().length === 0) {
+      return reply.code(204).send();
+    }
+
     const body = parseInput(gmailPubSubBodySchema, request.body);
     const pushData = parseGmailPushData(body.message.data);
     const mailbox = pushData.emailAddress.trim().toLowerCase();
@@ -914,6 +942,7 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
       return reply.code(204).send();
     }
 
+    const previousHistoryId = account.watchHistoryId;
     if (pushData.historyId !== undefined) {
       await ctx.prisma.connectedAccount.update({
         where: { id: account.id },
@@ -921,34 +950,34 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
       });
     }
 
-    const externalId =
-      pushData.id ??
-      body.message.messageId ??
-      body.message.message_id ??
-      (pushData.historyId !== undefined ? `history:${String(pushData.historyId)}` : mailbox);
-    const sender = pushData.from?.trim() ?? mailbox;
-    const subject = pushData.subject?.trim() || 'Gmail mailbox update';
-    const snippet =
-      pushData.snippet?.trim() ||
-      pushData.body?.trim() ||
-      (pushData.historyId !== undefined
-        ? `Gmail history ${String(pushData.historyId)}`
-        : 'Gmail mailbox update');
+    const encryptionKey = ctx.env.TOKEN_ENCRYPTION_KEY;
+    const accessTokenEnc = account.accessTokenEnc;
+    const historyStart = previousHistoryId ?? (pushData.historyId !== undefined ? String(pushData.historyId) : null);
+    if (encryptionKey !== undefined && accessTokenEnc !== null && historyStart !== null) {
+      void (async () => {
+        try {
+          const accessToken = decryptSecret(accessTokenEnc, encryptionKey);
+          const messages = await fetchGmailHistoryMessages({
+            accessToken,
+            startHistoryId: historyStart,
+          });
+          for (const message of messages) {
+            await persistInterceptedMessage(ctx.prisma, {
+              account,
+              externalId: message.externalId,
+              sender: message.sender,
+              subject: message.subject,
+              snippet: message.snippet.slice(0, SMS_SNIPPET_MAX_LENGTH),
+              receivedAt: ctx.now(),
+            });
+          }
+        } catch (error: unknown) {
+          request.log.error(error, 'Gmail history fetch failed');
+        }
+      })();
+    }
 
-    const persisted = await persistInterceptedMessage(ctx.prisma, {
-      account,
-      externalId,
-      sender,
-      subject,
-      snippet,
-      receivedAt: ctx.now(),
-    });
-
-    return reply.code(200).send({
-      status: persisted.idempotent ? 'already_processed' : 'accepted',
-      idempotent: persisted.idempotent,
-      messageId: persisted.message.id,
-    });
+    return reply.code(200).send({ queued: true });
   });
 
   const handleOutlookWebhook = async (request: FastifyRequest, reply: FastifyReply) => {
