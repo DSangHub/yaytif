@@ -1,14 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import {
+  ConnectedAccountProvider,
+  InterceptedMessageChannel,
   LedgerEntryType,
   PayoutRail,
   PayoutStatus,
   Prisma,
+  UrgencyMatchField,
   type AdSession,
+  type ConnectedAccount,
+  type InterceptedMessage,
   type LedgerEntry,
   type PayoutRequest,
   type PrismaClient,
   type SponsoredAlert,
+  type UrgencyRule,
   type User,
 } from '@prisma/client';
 
@@ -18,6 +24,9 @@ interface StoreState {
   adSessions: Map<string, AdSession>;
   ledgerEntries: Map<string, LedgerEntry>;
   payoutRequests: Map<string, PayoutRequest>;
+  connectedAccounts: Map<string, ConnectedAccount>;
+  urgencyRules: Map<string, UrgencyRule>;
+  interceptedMessages: Map<string, InterceptedMessage>;
 }
 
 function cloneDecimal(value: Prisma.Decimal): Prisma.Decimal {
@@ -70,6 +79,30 @@ function clonePayout(payout: PayoutRequest): PayoutRequest {
   };
 }
 
+function cloneConnectedAccount(account: ConnectedAccount): ConnectedAccount {
+  return {
+    ...account,
+    createdAt: new Date(account.createdAt.getTime()),
+  };
+}
+
+function cloneUrgencyRule(rule: UrgencyRule): UrgencyRule {
+  return {
+    ...rule,
+    createdAt: new Date(rule.createdAt.getTime()),
+    updatedAt: new Date(rule.updatedAt.getTime()),
+  };
+}
+
+function cloneInterceptedMessage(message: InterceptedMessage): InterceptedMessage {
+  return {
+    ...message,
+    receivedAt: new Date(message.receivedAt.getTime()),
+    expiresAt: new Date(message.expiresAt.getTime()),
+    createdAt: new Date(message.createdAt.getTime()),
+  };
+}
+
 function snapshotState(state: StoreState): StoreState {
   return {
     users: new Map([...state.users.entries()].map(([k, v]) => [k, cloneUser(v)])),
@@ -83,7 +116,54 @@ function snapshotState(state: StoreState): StoreState {
     payoutRequests: new Map(
       [...state.payoutRequests.entries()].map(([k, v]) => [k, clonePayout(v)]),
     ),
+    connectedAccounts: new Map(
+      [...state.connectedAccounts.entries()].map(([k, v]) => [k, cloneConnectedAccount(v)]),
+    ),
+    urgencyRules: new Map(
+      [...state.urgencyRules.entries()].map(([k, v]) => [k, cloneUrgencyRule(v)]),
+    ),
+    interceptedMessages: new Map(
+      [...state.interceptedMessages.entries()].map(([k, v]) => [k, cloneInterceptedMessage(v)]),
+    ),
   };
+}
+
+function notFoundError(): Prisma.PrismaClientKnownRequestError {
+  return new Prisma.PrismaClientKnownRequestError('Record not found', {
+    code: 'P2025',
+    clientVersion: '6.19.3',
+  });
+}
+
+function uniqueConstraintError(): Prisma.PrismaClientKnownRequestError {
+  return new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+    code: 'P2002',
+    clientVersion: '6.19.3',
+  });
+}
+
+function sortRows<T>(
+  rows: T[],
+  orderBy: Array<Record<string, 'asc' | 'desc'>> | undefined,
+): T[] {
+  if (orderBy === undefined) {
+    return rows;
+  }
+  return rows.sort((a, b) => {
+    for (const clause of orderBy) {
+      for (const [key, dir] of Object.entries(clause)) {
+        const cmp = compareValues(
+          (a as Record<string, unknown>)[key],
+          (b as Record<string, unknown>)[key],
+          dir,
+        );
+        if (cmp !== 0) {
+          return cmp;
+        }
+      }
+    }
+    return 0;
+  });
 }
 
 function applyDecimalMutation(
@@ -227,6 +307,20 @@ export interface MockPrismaHarness {
       Omit<PayoutRequest, 'userId' | 'amount'>
     >,
   ) => PayoutRequest;
+  seedConnectedAccount: (
+    overrides: { userId: string; provider: ConnectedAccountProvider; externalAccountId: string } & Partial<
+      Omit<ConnectedAccount, 'userId' | 'provider' | 'externalAccountId'>
+    >,
+  ) => ConnectedAccount;
+  seedUrgencyRule: (
+    overrides: { userId: string } & Partial<Omit<UrgencyRule, 'userId'>>,
+  ) => UrgencyRule;
+  seedInterceptedMessage: (
+    overrides: {
+      userId: string;
+      connectedAccountId: string;
+    } & Partial<Omit<InterceptedMessage, 'userId' | 'connectedAccountId'>>,
+  ) => InterceptedMessage;
 }
 
 export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPrismaHarness {
@@ -236,6 +330,9 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
     adSessions: new Map(),
     ledgerEntries: new Map(),
     payoutRequests: new Map(),
+    connectedAccounts: new Map(),
+    urgencyRules: new Map(),
+    interceptedMessages: new Map(),
   };
 
   let databaseHealthy = true;
@@ -748,6 +845,385 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
         return rows.map(clonePayout);
       },
     },
+    connectedAccount: {
+      findUnique: async (args: {
+        where: {
+          id?: string;
+          provider_externalAccountId?: {
+            provider: ConnectedAccountProvider;
+            externalAccountId: string;
+          };
+        };
+      }) => {
+        const store = getStore();
+        if (args.where.id !== undefined) {
+          const found = store.connectedAccounts.get(args.where.id);
+          return found ? cloneConnectedAccount(found) : null;
+        }
+        const compound = args.where.provider_externalAccountId;
+        if (compound !== undefined) {
+          for (const account of store.connectedAccounts.values()) {
+            if (
+              account.provider === compound.provider &&
+              account.externalAccountId === compound.externalAccountId
+            ) {
+              return cloneConnectedAccount(account);
+            }
+          }
+        }
+        return null;
+      },
+      findFirst: async (args: {
+        where?: {
+          provider?: ConnectedAccountProvider;
+          active?: boolean;
+          webhookClientState?: string;
+          userId?: string;
+        };
+      }) => {
+        const store = getStore();
+        for (const account of store.connectedAccounts.values()) {
+          if (args.where?.provider !== undefined && account.provider !== args.where.provider) {
+            continue;
+          }
+          if (args.where?.active !== undefined && account.active !== args.where.active) {
+            continue;
+          }
+          if (
+            args.where?.webhookClientState !== undefined &&
+            account.webhookClientState !== args.where.webhookClientState
+          ) {
+            continue;
+          }
+          if (args.where?.userId !== undefined && account.userId !== args.where.userId) {
+            continue;
+          }
+          return cloneConnectedAccount(account);
+        }
+        return null;
+      },
+      findMany: async (args: {
+        where?: { userId?: string; provider?: ConnectedAccountProvider; active?: boolean };
+        orderBy?: Array<Record<string, 'asc' | 'desc'>>;
+      }) => {
+        const store = getStore();
+        const rows = [...store.connectedAccounts.values()].filter((account) => {
+          if (args.where?.userId !== undefined && account.userId !== args.where.userId) {
+            return false;
+          }
+          if (args.where?.provider !== undefined && account.provider !== args.where.provider) {
+            return false;
+          }
+          if (args.where?.active !== undefined && account.active !== args.where.active) {
+            return false;
+          }
+          return true;
+        });
+        return sortRows(rows, args.orderBy).map(cloneConnectedAccount);
+      },
+      upsert: async (args: {
+        where: {
+          provider_externalAccountId: {
+            provider: ConnectedAccountProvider;
+            externalAccountId: string;
+          };
+        };
+        create: {
+          userId: string;
+          provider: ConnectedAccountProvider;
+          externalAccountId: string;
+          webhookClientState?: string | null;
+          active?: boolean;
+        };
+        update: {
+          userId?: string;
+          webhookClientState?: string | null;
+          active?: boolean;
+        };
+      }) => {
+        const store = getStore();
+        const compound = args.where.provider_externalAccountId;
+        let existing: ConnectedAccount | undefined;
+        for (const account of store.connectedAccounts.values()) {
+          if (
+            account.provider === compound.provider &&
+            account.externalAccountId === compound.externalAccountId
+          ) {
+            existing = account;
+            break;
+          }
+        }
+        if (existing) {
+          const updated: ConnectedAccount = {
+            ...existing,
+            userId: args.update.userId ?? existing.userId,
+            webhookClientState:
+              args.update.webhookClientState !== undefined
+                ? args.update.webhookClientState
+                : existing.webhookClientState,
+            active: args.update.active ?? existing.active,
+          };
+          store.connectedAccounts.set(updated.id, updated);
+          return cloneConnectedAccount(updated);
+        }
+        const created: ConnectedAccount = {
+          id: randomUUID(),
+          userId: args.create.userId,
+          provider: args.create.provider,
+          externalAccountId: args.create.externalAccountId,
+          webhookClientState: args.create.webhookClientState ?? null,
+          active: args.create.active ?? true,
+          createdAt: nextTimestamp(),
+        };
+        store.connectedAccounts.set(created.id, created);
+        return cloneConnectedAccount(created);
+      },
+      delete: async (args: { where: { id: string } }) => {
+        const store = getStore();
+        const existing = store.connectedAccounts.get(args.where.id);
+        if (!existing) {
+          throw notFoundError();
+        }
+        store.connectedAccounts.delete(args.where.id);
+        return cloneConnectedAccount(existing);
+      },
+    },
+    urgencyRule: {
+      create: async (args: {
+        data: {
+          userId: string;
+          name: string;
+          matchField: UrgencyMatchField;
+          matchValue: string;
+          color: string;
+          priority?: number;
+          ttlSeconds?: number;
+          active?: boolean;
+        };
+      }) => {
+        const store = getStore();
+        const createdAt = nextTimestamp();
+        const created: UrgencyRule = {
+          id: randomUUID(),
+          userId: args.data.userId,
+          name: args.data.name,
+          matchField: args.data.matchField,
+          matchValue: args.data.matchValue,
+          color: args.data.color,
+          priority: args.data.priority ?? 100,
+          ttlSeconds: args.data.ttlSeconds ?? 86400,
+          active: args.data.active ?? true,
+          createdAt,
+          updatedAt: createdAt,
+        };
+        store.urgencyRules.set(created.id, created);
+        return cloneUrgencyRule(created);
+      },
+      findUnique: async (args: { where: { id: string } }) => {
+        const found = getStore().urgencyRules.get(args.where.id);
+        return found ? cloneUrgencyRule(found) : null;
+      },
+      findMany: async (args: {
+        where?: { userId?: string; active?: boolean };
+        orderBy?: Array<Record<string, 'asc' | 'desc'>>;
+      }) => {
+        const store = getStore();
+        const rows = [...store.urgencyRules.values()].filter((rule) => {
+          if (args.where?.userId !== undefined && rule.userId !== args.where.userId) {
+            return false;
+          }
+          if (args.where?.active !== undefined && rule.active !== args.where.active) {
+            return false;
+          }
+          return true;
+        });
+        return sortRows(rows, args.orderBy).map(cloneUrgencyRule);
+      },
+      update: async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+        const store = getStore();
+        const existing = store.urgencyRules.get(args.where.id);
+        if (!existing) {
+          throw notFoundError();
+        }
+        const updated: UrgencyRule = {
+          ...existing,
+          name: typeof args.data['name'] === 'string' ? args.data['name'] : existing.name,
+          matchField:
+            typeof args.data['matchField'] === 'string'
+              ? (args.data['matchField'] as UrgencyMatchField)
+              : existing.matchField,
+          matchValue:
+            typeof args.data['matchValue'] === 'string'
+              ? args.data['matchValue']
+              : existing.matchValue,
+          color: typeof args.data['color'] === 'string' ? args.data['color'] : existing.color,
+          priority:
+            typeof args.data['priority'] === 'number' ? args.data['priority'] : existing.priority,
+          ttlSeconds:
+            typeof args.data['ttlSeconds'] === 'number'
+              ? args.data['ttlSeconds']
+              : existing.ttlSeconds,
+          active: typeof args.data['active'] === 'boolean' ? args.data['active'] : existing.active,
+          updatedAt: nextTimestamp(),
+        };
+        store.urgencyRules.set(updated.id, updated);
+        return cloneUrgencyRule(updated);
+      },
+      delete: async (args: { where: { id: string } }) => {
+        const store = getStore();
+        const existing = store.urgencyRules.get(args.where.id);
+        if (!existing) {
+          throw notFoundError();
+        }
+        store.urgencyRules.delete(args.where.id);
+        for (const message of store.interceptedMessages.values()) {
+          if (message.urgencyRuleId === existing.id) {
+            store.interceptedMessages.set(message.id, { ...message, urgencyRuleId: null });
+          }
+        }
+        return cloneUrgencyRule(existing);
+      },
+    },
+    interceptedMessage: {
+      findUnique: async (args: {
+        where: {
+          id?: string;
+          connectedAccountId_providerMessageId?: {
+            connectedAccountId: string;
+            providerMessageId: string;
+          };
+        };
+      }) => {
+        const store = getStore();
+        if (args.where.id !== undefined) {
+          const found = store.interceptedMessages.get(args.where.id);
+          return found ? cloneInterceptedMessage(found) : null;
+        }
+        const compound = args.where.connectedAccountId_providerMessageId;
+        if (compound !== undefined) {
+          for (const message of store.interceptedMessages.values()) {
+            if (
+              message.connectedAccountId === compound.connectedAccountId &&
+              message.providerMessageId === compound.providerMessageId
+            ) {
+              return cloneInterceptedMessage(message);
+            }
+          }
+        }
+        return null;
+      },
+      findMany: async (args: {
+        where?: {
+          userId?: string;
+          connectedAccountId?: string;
+          channel?: InterceptedMessageChannel;
+          expiresAt?: unknown;
+        };
+        orderBy?: Array<Record<string, 'asc' | 'desc'>>;
+        cursor?: { id: string };
+        skip?: number;
+        take?: number;
+      }) => {
+        const store = getStore();
+        let rows = [...store.interceptedMessages.values()].filter((message) => {
+          if (args.where?.userId !== undefined && message.userId !== args.where.userId) {
+            return false;
+          }
+          if (
+            args.where?.connectedAccountId !== undefined &&
+            message.connectedAccountId !== args.where.connectedAccountId
+          ) {
+            return false;
+          }
+          if (args.where?.channel !== undefined && message.channel !== args.where.channel) {
+            return false;
+          }
+          if (!matchesDateFilter(message.expiresAt, args.where?.expiresAt)) {
+            return false;
+          }
+          return true;
+        });
+        rows = sortRows(rows, args.orderBy);
+        if (args.cursor !== undefined) {
+          const cursorIndex = rows.findIndex((row) => row.id === args.cursor?.id);
+          if (cursorIndex === -1) {
+            return [];
+          }
+          rows = rows.slice(cursorIndex + (args.skip ?? 0));
+        } else if (args.skip !== undefined) {
+          rows = rows.slice(args.skip);
+        }
+        if (args.take !== undefined) {
+          rows = rows.slice(0, args.take);
+        }
+        return rows.map(cloneInterceptedMessage);
+      },
+      create: async (args: {
+        data: {
+          userId: string;
+          connectedAccountId: string;
+          urgencyRuleId?: string | null;
+          channel: InterceptedMessageChannel;
+          providerMessageId: string;
+          sender: string;
+          subject?: string | null;
+          body: string;
+          urgencyColor?: string;
+          receivedAt: Date;
+          expiresAt: Date;
+        };
+      }) => {
+        const store = getStore();
+        for (const message of store.interceptedMessages.values()) {
+          if (
+            message.connectedAccountId === args.data.connectedAccountId &&
+            message.providerMessageId === args.data.providerMessageId
+          ) {
+            throw uniqueConstraintError();
+          }
+        }
+        const created: InterceptedMessage = {
+          id: randomUUID(),
+          userId: args.data.userId,
+          connectedAccountId: args.data.connectedAccountId,
+          urgencyRuleId: args.data.urgencyRuleId ?? null,
+          channel: args.data.channel,
+          providerMessageId: args.data.providerMessageId,
+          sender: args.data.sender,
+          subject: args.data.subject ?? null,
+          body: args.data.body,
+          urgencyColor: args.data.urgencyColor ?? '#6B7280',
+          receivedAt: args.data.receivedAt,
+          expiresAt: args.data.expiresAt,
+          createdAt: nextTimestamp(),
+        };
+        store.interceptedMessages.set(created.id, created);
+        return cloneInterceptedMessage(created);
+      },
+      deleteMany: async (args: {
+        where?: { connectedAccountId?: string; expiresAt?: unknown; userId?: string };
+      }) => {
+        const store = getStore();
+        let count = 0;
+        for (const [id, message] of [...store.interceptedMessages.entries()]) {
+          if (
+            args.where?.connectedAccountId !== undefined &&
+            message.connectedAccountId !== args.where.connectedAccountId
+          ) {
+            continue;
+          }
+          if (args.where?.userId !== undefined && message.userId !== args.where.userId) {
+            continue;
+          }
+          if (!matchesDateFilter(message.expiresAt, args.where?.expiresAt)) {
+            continue;
+          }
+          store.interceptedMessages.delete(id);
+          count += 1;
+        }
+        return { count };
+      },
+    },
   });
 
   const rootDelegates = buildDelegate(() => state);
@@ -857,6 +1333,57 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       };
       state.payoutRequests.set(payout.id, payout);
       return clonePayout(payout);
+    },
+    seedConnectedAccount: (overrides) => {
+      const account: ConnectedAccount = {
+        id: overrides.id ?? randomUUID(),
+        userId: overrides.userId,
+        provider: overrides.provider,
+        externalAccountId: overrides.externalAccountId,
+        webhookClientState: overrides.webhookClientState ?? null,
+        active: overrides.active ?? true,
+        createdAt: overrides.createdAt ?? nextTimestamp(),
+      };
+      state.connectedAccounts.set(account.id, account);
+      return cloneConnectedAccount(account);
+    },
+    seedUrgencyRule: (overrides) => {
+      const createdAt = overrides.createdAt ?? nextTimestamp();
+      const rule: UrgencyRule = {
+        id: overrides.id ?? randomUUID(),
+        userId: overrides.userId,
+        name: overrides.name ?? 'Urgent color',
+        matchField: overrides.matchField ?? UrgencyMatchField.KEYWORD,
+        matchValue: overrides.matchValue ?? 'urgent',
+        color: overrides.color ?? '#EF4444',
+        priority: overrides.priority ?? 100,
+        ttlSeconds: overrides.ttlSeconds ?? 86400,
+        active: overrides.active ?? true,
+        createdAt,
+        updatedAt: overrides.updatedAt ?? createdAt,
+      };
+      state.urgencyRules.set(rule.id, rule);
+      return cloneUrgencyRule(rule);
+    },
+    seedInterceptedMessage: (overrides) => {
+      const receivedAt = overrides.receivedAt ?? nextTimestamp();
+      const message: InterceptedMessage = {
+        id: overrides.id ?? randomUUID(),
+        userId: overrides.userId,
+        connectedAccountId: overrides.connectedAccountId,
+        urgencyRuleId: overrides.urgencyRuleId ?? null,
+        channel: overrides.channel ?? InterceptedMessageChannel.SMS,
+        providerMessageId: overrides.providerMessageId ?? `msg-${randomUUID()}`,
+        sender: overrides.sender ?? '+15550001111',
+        subject: overrides.subject ?? null,
+        body: overrides.body ?? 'Hello',
+        urgencyColor: overrides.urgencyColor ?? '#6B7280',
+        receivedAt,
+        expiresAt: overrides.expiresAt ?? new Date(receivedAt.getTime() + 86_400_000),
+        createdAt: overrides.createdAt ?? receivedAt,
+      };
+      state.interceptedMessages.set(message.id, message);
+      return cloneInterceptedMessage(message);
     },
   };
 }

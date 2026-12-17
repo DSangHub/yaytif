@@ -7,6 +7,7 @@ import { registerErrorHandler } from './lib/errors.js';
 import { checkDatabaseConnection, disconnectPrisma, prisma as defaultPrisma } from './lib/prisma.js';
 import { registerAlertRoutes } from './routes/alerts.js';
 import type { RouteContext } from './routes/context.js';
+import { registerInterceptRoutes } from './routes/intercept.js';
 import { registerPayoutRoutes } from './routes/payouts.js';
 import { registerPostbackRoutes } from './routes/postbacks.js';
 import { registerSessionRoutes } from './routes/sessions.js';
@@ -89,6 +90,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       registerPostbackRoutes(api, routeContext);
       registerWalletRoutes(api, routeContext);
       registerPayoutRoutes(api, routeContext);
+      registerInterceptRoutes(api, routeContext);
     },
     { prefix: '/api/v1' },
   );

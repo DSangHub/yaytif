@@ -1,4 +1,12 @@
-import type { LedgerEntry, PayoutRequest, SponsoredAlert, User } from '@prisma/client';
+import type {
+  ConnectedAccount,
+  InterceptedMessage,
+  LedgerEntry,
+  PayoutRequest,
+  SponsoredAlert,
+  UrgencyRule,
+  User,
+} from '@prisma/client';
 import { formatDecimal4, formatDecimal6 } from './decimal.js';
 
 export interface SerializedUserProfile {
@@ -93,6 +101,45 @@ export function serializeLedgerEntry(entry: LedgerEntry): SerializedLedgerEntry 
   };
 }
 
+export interface SerializedConnectedAccount {
+  id: string;
+  userId: string;
+  provider: ConnectedAccount['provider'];
+  externalAccountId: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface SerializedUrgencyRule {
+  id: string;
+  userId: string;
+  name: string;
+  matchField: UrgencyRule['matchField'];
+  matchValue: string;
+  color: string;
+  priority: number;
+  ttlSeconds: number;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SerializedInterceptedMessage {
+  id: string;
+  userId: string;
+  connectedAccountId: string;
+  urgencyRuleId: string | null;
+  channel: InterceptedMessage['channel'];
+  providerMessageId: string;
+  sender: string;
+  subject: string | null;
+  body: string;
+  urgencyColor: string;
+  receivedAt: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
 export function serializePayoutRequest(payout: PayoutRequest): SerializedPayoutRequest {
   return {
     id: payout.id,
@@ -104,5 +151,52 @@ export function serializePayoutRequest(payout: PayoutRequest): SerializedPayoutR
     status: payout.status,
     externalTxId: payout.externalTxId,
     createdAt: payout.createdAt.toISOString(),
+  };
+}
+
+export function serializeConnectedAccount(account: ConnectedAccount): SerializedConnectedAccount {
+  return {
+    id: account.id,
+    userId: account.userId,
+    provider: account.provider,
+    externalAccountId: account.externalAccountId,
+    active: account.active,
+    createdAt: account.createdAt.toISOString(),
+  };
+}
+
+export function serializeUrgencyRule(rule: UrgencyRule): SerializedUrgencyRule {
+  return {
+    id: rule.id,
+    userId: rule.userId,
+    name: rule.name,
+    matchField: rule.matchField,
+    matchValue: rule.matchValue,
+    color: rule.color,
+    priority: rule.priority,
+    ttlSeconds: rule.ttlSeconds,
+    active: rule.active,
+    createdAt: rule.createdAt.toISOString(),
+    updatedAt: rule.updatedAt.toISOString(),
+  };
+}
+
+export function serializeInterceptedMessage(
+  message: InterceptedMessage,
+): SerializedInterceptedMessage {
+  return {
+    id: message.id,
+    userId: message.userId,
+    connectedAccountId: message.connectedAccountId,
+    urgencyRuleId: message.urgencyRuleId,
+    channel: message.channel,
+    providerMessageId: message.providerMessageId,
+    sender: message.sender,
+    subject: message.subject,
+    body: message.body,
+    urgencyColor: message.urgencyColor,
+    receivedAt: message.receivedAt.toISOString(),
+    expiresAt: message.expiresAt.toISOString(),
+    createdAt: message.createdAt.toISOString(),
   };
 }

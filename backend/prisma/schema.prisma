@@ -30,6 +30,24 @@ enum PayoutStatus {
   FAILED
 }
 
+enum ConnectedAccountProvider {
+  TWILIO_SMS
+  GMAIL
+  OUTLOOK
+}
+
+enum InterceptedMessageChannel {
+  SMS
+  EMAIL
+}
+
+enum UrgencyMatchField {
+  SENDER
+  SUBJECT
+  BODY
+  KEYWORD
+}
+
 model User {
   id              String   @id @default(uuid()) @db.Uuid
   phoneHash       String   @unique
@@ -42,9 +60,12 @@ model User {
   dailyCapResetAt DateTime @default(now())
   createdAt       DateTime @default(now())
 
-  adSessions     AdSession[]
-  ledgerEntries  LedgerEntry[]
-  payoutRequests PayoutRequest[]
+  adSessions           AdSession[]
+  ledgerEntries        LedgerEntry[]
+  payoutRequests       PayoutRequest[]
+  connectedAccounts    ConnectedAccount[]
+  urgencyRules         UrgencyRule[]
+  interceptedMessages  InterceptedMessage[]
 
   @@index([countryCode])
   @@index([createdAt])
@@ -127,4 +148,68 @@ model PayoutRequest {
   @@index([status, createdAt])
   @@index([rail, status])
   @@map("payout_requests")
+}
+
+// User-connected SMS/email channels only. Android NotificationListener
+// vault data is never modeled or stored by this backend.
+model ConnectedAccount {
+  id                 String                    @id @default(uuid()) @db.Uuid
+  userId             String                    @db.Uuid
+  provider           ConnectedAccountProvider
+  externalAccountId  String
+  webhookClientState String?
+  active             Boolean                   @default(true)
+  createdAt          DateTime                  @default(now())
+
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  interceptedMessages InterceptedMessage[]
+
+  @@unique([provider, externalAccountId])
+  @@index([userId, provider])
+  @@map("connected_accounts")
+}
+
+model UrgencyRule {
+  id         String            @id @default(uuid()) @db.Uuid
+  userId     String            @db.Uuid
+  name       String
+  matchField UrgencyMatchField
+  matchValue String
+  color      String            @db.VarChar(16)
+  priority   Int               @default(100)
+  ttlSeconds Int               @default(86400)
+  active     Boolean           @default(true)
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  interceptedMessages InterceptedMessage[]
+
+  @@index([userId, active, priority])
+  @@map("urgency_rules")
+}
+
+model InterceptedMessage {
+  id                 String                     @id @default(uuid()) @db.Uuid
+  userId             String                     @db.Uuid
+  connectedAccountId String                     @db.Uuid
+  urgencyRuleId      String?                    @db.Uuid
+  channel            InterceptedMessageChannel
+  providerMessageId  String
+  sender             String
+  subject            String?
+  body               String
+  urgencyColor       String                     @default("#6B7280") @db.VarChar(16)
+  receivedAt         DateTime
+  expiresAt          DateTime
+  createdAt          DateTime                   @default(now())
+
+  user             User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  connectedAccount ConnectedAccount @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
+  urgencyRule      UrgencyRule?     @relation(fields: [urgencyRuleId], references: [id], onDelete: SetNull)
+
+  @@unique([connectedAccountId, providerMessageId])
+  @@index([userId, expiresAt, receivedAt])
+  @@index([expiresAt])
+  @@map("intercepted_messages")
 }

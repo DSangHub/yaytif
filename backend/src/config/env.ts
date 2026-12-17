@@ -25,6 +25,9 @@ const envSchema = z.object({
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
   DAILY_ATTENTION_EARNINGS_CAP: positiveDecimalEnvSchema.default('10.000000'),
   POSTBACK_SECRET: optionalSecretSchema,
+  TWILIO_AUTH_TOKEN: optionalSecretSchema,
+  GMAIL_PUBSUB_TOKEN: optionalSecretSchema,
+  OUTLOOK_WEBHOOK_CLIENT_STATE: optionalSecretSchema,
 });
 
 export type Env = z.infer<typeof envSchema>;
