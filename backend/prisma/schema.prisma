@@ -30,22 +30,17 @@ enum PayoutStatus {
   FAILED
 }
 
-enum ConnectedAccountProvider {
-  TWILIO_SMS
-  GMAIL
-  OUTLOOK
+enum ChannelType {
+  EMAIL_GMAIL
+  EMAIL_OUTLOOK
+  SMS_TWILIO
 }
 
-enum InterceptedMessageChannel {
-  SMS
-  EMAIL
-}
-
-enum UrgencyMatchField {
-  SENDER
-  SUBJECT
-  BODY
-  KEYWORD
+enum UrgencyColor {
+  RED
+  AMBER
+  GREEN
+  BLUE
 }
 
 model User {
@@ -153,63 +148,54 @@ model PayoutRequest {
 // User-connected SMS/email channels only. Android NotificationListener
 // vault data is never modeled or stored by this backend.
 model ConnectedAccount {
-  id                 String                    @id @default(uuid()) @db.Uuid
-  userId             String                    @db.Uuid
-  provider           ConnectedAccountProvider
-  externalAccountId  String
-  webhookClientState String?
-  active             Boolean                   @default(true)
-  createdAt          DateTime                  @default(now())
+  id              String      @id @default(uuid()) @db.Uuid
+  userId          String      @db.Uuid
+  channel         ChannelType
+  address         String
+  accessTokenEnc  String?
+  refreshTokenEnc String?
+  watchHistoryId  String?
+  subscriptionId  String?
+  watchExpiresAt  DateTime?
+  createdAt       DateTime    @default(now())
 
-  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  interceptedMessages InterceptedMessage[]
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@unique([provider, externalAccountId])
-  @@index([userId, provider])
+  @@unique([channel, address])
+  @@index([userId, channel])
   @@map("connected_accounts")
 }
 
 model UrgencyRule {
-  id         String            @id @default(uuid()) @db.Uuid
-  userId     String            @db.Uuid
-  name       String
-  matchField UrgencyMatchField
-  matchValue String
-  color      String            @db.VarChar(16)
-  priority   Int               @default(100)
-  ttlSeconds Int               @default(86400)
-  active     Boolean           @default(true)
-  createdAt  DateTime          @default(now())
-  updatedAt  DateTime          @updatedAt
+  id             String       @id @default(uuid()) @db.Uuid
+  userId         String       @db.Uuid
+  matchSender    String?
+  matchKeyword   String?
+  color          UrgencyColor
+  autoDeleteMins Int?
+  priorityOrder  Int          @default(10)
 
-  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  interceptedMessages InterceptedMessage[]
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([userId, active, priority])
+  @@index([userId, priorityOrder])
   @@map("urgency_rules")
 }
 
 model InterceptedMessage {
-  id                 String                     @id @default(uuid()) @db.Uuid
-  userId             String                     @db.Uuid
-  connectedAccountId String                     @db.Uuid
-  urgencyRuleId      String?                    @db.Uuid
-  channel            InterceptedMessageChannel
-  providerMessageId  String
-  sender             String
-  subject            String?
-  body               String
-  urgencyColor       String                     @default("#6B7280") @db.VarChar(16)
-  receivedAt         DateTime
-  expiresAt          DateTime
-  createdAt          DateTime                   @default(now())
+  id         String       @id @default(uuid()) @db.Uuid
+  userId     String       @db.Uuid
+  channel    ChannelType
+  externalId String
+  sender     String
+  subject    String?
+  snippet    String
+  color      UrgencyColor @default(BLUE)
+  expiresAt  DateTime?
+  receivedAt DateTime     @default(now())
 
-  user             User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  connectedAccount ConnectedAccount @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
-  urgencyRule      UrgencyRule?     @relation(fields: [urgencyRuleId], references: [id], onDelete: SetNull)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@unique([connectedAccountId, providerMessageId])
-  @@index([userId, expiresAt, receivedAt])
+  @@unique([channel, externalId])
   @@index([expiresAt])
   @@map("intercepted_messages")
 }

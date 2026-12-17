@@ -1,12 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import {
-  ConnectedAccountProvider,
-  InterceptedMessageChannel,
+  ChannelType,
   LedgerEntryType,
   PayoutRail,
   PayoutStatus,
   Prisma,
-  UrgencyMatchField,
+  UrgencyColor,
   type AdSession,
   type ConnectedAccount,
   type InterceptedMessage,
@@ -82,24 +81,20 @@ function clonePayout(payout: PayoutRequest): PayoutRequest {
 function cloneConnectedAccount(account: ConnectedAccount): ConnectedAccount {
   return {
     ...account,
+    watchExpiresAt: account.watchExpiresAt ? new Date(account.watchExpiresAt.getTime()) : null,
     createdAt: new Date(account.createdAt.getTime()),
   };
 }
 
 function cloneUrgencyRule(rule: UrgencyRule): UrgencyRule {
-  return {
-    ...rule,
-    createdAt: new Date(rule.createdAt.getTime()),
-    updatedAt: new Date(rule.updatedAt.getTime()),
-  };
+  return { ...rule };
 }
 
 function cloneInterceptedMessage(message: InterceptedMessage): InterceptedMessage {
   return {
     ...message,
     receivedAt: new Date(message.receivedAt.getTime()),
-    expiresAt: new Date(message.expiresAt.getTime()),
-    createdAt: new Date(message.createdAt.getTime()),
+    expiresAt: message.expiresAt ? new Date(message.expiresAt.getTime()) : null,
   };
 }
 
@@ -234,9 +229,15 @@ function matchesDecimalFilter(value: Prisma.Decimal, filter: unknown): boolean {
   return true;
 }
 
-function matchesDateFilter(value: Date, filter: unknown): boolean {
+function matchesDateFilter(value: Date | null, filter: unknown): boolean {
   if (filter === undefined) {
     return true;
+  }
+  if (filter === null) {
+    return value === null;
+  }
+  if (value === null) {
+    return false;
   }
   if (filter instanceof Date) {
     return value.getTime() === filter.getTime();
@@ -308,18 +309,15 @@ export interface MockPrismaHarness {
     >,
   ) => PayoutRequest;
   seedConnectedAccount: (
-    overrides: { userId: string; provider: ConnectedAccountProvider; externalAccountId: string } & Partial<
-      Omit<ConnectedAccount, 'userId' | 'provider' | 'externalAccountId'>
+    overrides: { userId: string; channel: ChannelType; address: string } & Partial<
+      Omit<ConnectedAccount, 'userId' | 'channel' | 'address'>
     >,
   ) => ConnectedAccount;
   seedUrgencyRule: (
     overrides: { userId: string } & Partial<Omit<UrgencyRule, 'userId'>>,
   ) => UrgencyRule;
   seedInterceptedMessage: (
-    overrides: {
-      userId: string;
-      connectedAccountId: string;
-    } & Partial<Omit<InterceptedMessage, 'userId' | 'connectedAccountId'>>,
+    overrides: { userId: string } & Partial<Omit<InterceptedMessage, 'userId'>>,
   ) => InterceptedMessage;
 }
 
@@ -849,9 +847,9 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       findUnique: async (args: {
         where: {
           id?: string;
-          provider_externalAccountId?: {
-            provider: ConnectedAccountProvider;
-            externalAccountId: string;
+          channel_address?: {
+            channel: ChannelType;
+            address: string;
           };
         };
       }) => {
@@ -860,13 +858,10 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
           const found = store.connectedAccounts.get(args.where.id);
           return found ? cloneConnectedAccount(found) : null;
         }
-        const compound = args.where.provider_externalAccountId;
+        const compound = args.where.channel_address;
         if (compound !== undefined) {
           for (const account of store.connectedAccounts.values()) {
-            if (
-              account.provider === compound.provider &&
-              account.externalAccountId === compound.externalAccountId
-            ) {
+            if (account.channel === compound.channel && account.address === compound.address) {
               return cloneConnectedAccount(account);
             }
           }
@@ -875,23 +870,19 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       },
       findFirst: async (args: {
         where?: {
-          provider?: ConnectedAccountProvider;
-          active?: boolean;
-          webhookClientState?: string;
+          channel?: ChannelType;
+          subscriptionId?: string;
           userId?: string;
         };
       }) => {
         const store = getStore();
         for (const account of store.connectedAccounts.values()) {
-          if (args.where?.provider !== undefined && account.provider !== args.where.provider) {
-            continue;
-          }
-          if (args.where?.active !== undefined && account.active !== args.where.active) {
+          if (args.where?.channel !== undefined && account.channel !== args.where.channel) {
             continue;
           }
           if (
-            args.where?.webhookClientState !== undefined &&
-            account.webhookClientState !== args.where.webhookClientState
+            args.where?.subscriptionId !== undefined &&
+            account.subscriptionId !== args.where.subscriptionId
           ) {
             continue;
           }
@@ -903,7 +894,7 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
         return null;
       },
       findMany: async (args: {
-        where?: { userId?: string; provider?: ConnectedAccountProvider; active?: boolean };
+        where?: { userId?: string; channel?: ChannelType };
         orderBy?: Array<Record<string, 'asc' | 'desc'>>;
       }) => {
         const store = getStore();
@@ -911,10 +902,7 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
           if (args.where?.userId !== undefined && account.userId !== args.where.userId) {
             return false;
           }
-          if (args.where?.provider !== undefined && account.provider !== args.where.provider) {
-            return false;
-          }
-          if (args.where?.active !== undefined && account.active !== args.where.active) {
+          if (args.where?.channel !== undefined && account.channel !== args.where.channel) {
             return false;
           }
           return true;
@@ -923,32 +911,35 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       },
       upsert: async (args: {
         where: {
-          provider_externalAccountId: {
-            provider: ConnectedAccountProvider;
-            externalAccountId: string;
+          channel_address: {
+            channel: ChannelType;
+            address: string;
           };
         };
         create: {
           userId: string;
-          provider: ConnectedAccountProvider;
-          externalAccountId: string;
-          webhookClientState?: string | null;
-          active?: boolean;
+          channel: ChannelType;
+          address: string;
+          accessTokenEnc?: string | null;
+          refreshTokenEnc?: string | null;
+          watchHistoryId?: string | null;
+          subscriptionId?: string | null;
+          watchExpiresAt?: Date | null;
         };
         update: {
           userId?: string;
-          webhookClientState?: string | null;
-          active?: boolean;
+          accessTokenEnc?: string | null;
+          refreshTokenEnc?: string | null;
+          watchHistoryId?: string | null;
+          subscriptionId?: string | null;
+          watchExpiresAt?: Date | null;
         };
       }) => {
         const store = getStore();
-        const compound = args.where.provider_externalAccountId;
+        const compound = args.where.channel_address;
         let existing: ConnectedAccount | undefined;
         for (const account of store.connectedAccounts.values()) {
-          if (
-            account.provider === compound.provider &&
-            account.externalAccountId === compound.externalAccountId
-          ) {
+          if (account.channel === compound.channel && account.address === compound.address) {
             existing = account;
             break;
           }
@@ -957,11 +948,26 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
           const updated: ConnectedAccount = {
             ...existing,
             userId: args.update.userId ?? existing.userId,
-            webhookClientState:
-              args.update.webhookClientState !== undefined
-                ? args.update.webhookClientState
-                : existing.webhookClientState,
-            active: args.update.active ?? existing.active,
+            accessTokenEnc:
+              args.update.accessTokenEnc !== undefined
+                ? args.update.accessTokenEnc
+                : existing.accessTokenEnc,
+            refreshTokenEnc:
+              args.update.refreshTokenEnc !== undefined
+                ? args.update.refreshTokenEnc
+                : existing.refreshTokenEnc,
+            watchHistoryId:
+              args.update.watchHistoryId !== undefined
+                ? args.update.watchHistoryId
+                : existing.watchHistoryId,
+            subscriptionId:
+              args.update.subscriptionId !== undefined
+                ? args.update.subscriptionId
+                : existing.subscriptionId,
+            watchExpiresAt:
+              args.update.watchExpiresAt !== undefined
+                ? args.update.watchExpiresAt
+                : existing.watchExpiresAt,
           };
           store.connectedAccounts.set(updated.id, updated);
           return cloneConnectedAccount(updated);
@@ -969,14 +975,48 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
         const created: ConnectedAccount = {
           id: randomUUID(),
           userId: args.create.userId,
-          provider: args.create.provider,
-          externalAccountId: args.create.externalAccountId,
-          webhookClientState: args.create.webhookClientState ?? null,
-          active: args.create.active ?? true,
+          channel: args.create.channel,
+          address: args.create.address,
+          accessTokenEnc: args.create.accessTokenEnc ?? null,
+          refreshTokenEnc: args.create.refreshTokenEnc ?? null,
+          watchHistoryId: args.create.watchHistoryId ?? null,
+          subscriptionId: args.create.subscriptionId ?? null,
+          watchExpiresAt: args.create.watchExpiresAt ?? null,
           createdAt: nextTimestamp(),
         };
         store.connectedAccounts.set(created.id, created);
         return cloneConnectedAccount(created);
+      },
+      update: async (args: {
+        where: { id: string };
+        data: {
+          watchHistoryId?: string | null;
+          subscriptionId?: string | null;
+          watchExpiresAt?: Date | null;
+        };
+      }) => {
+        const store = getStore();
+        const existing = store.connectedAccounts.get(args.where.id);
+        if (!existing) {
+          throw notFoundError();
+        }
+        const updated: ConnectedAccount = {
+          ...existing,
+          watchHistoryId:
+            args.data.watchHistoryId !== undefined
+              ? args.data.watchHistoryId
+              : existing.watchHistoryId,
+          subscriptionId:
+            args.data.subscriptionId !== undefined
+              ? args.data.subscriptionId
+              : existing.subscriptionId,
+          watchExpiresAt:
+            args.data.watchExpiresAt !== undefined
+              ? args.data.watchExpiresAt
+              : existing.watchExpiresAt,
+        };
+        store.connectedAccounts.set(updated.id, updated);
+        return cloneConnectedAccount(updated);
       },
       delete: async (args: { where: { id: string } }) => {
         const store = getStore();
@@ -992,29 +1032,22 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       create: async (args: {
         data: {
           userId: string;
-          name: string;
-          matchField: UrgencyMatchField;
-          matchValue: string;
-          color: string;
-          priority?: number;
-          ttlSeconds?: number;
-          active?: boolean;
+          matchSender?: string | null;
+          matchKeyword?: string | null;
+          color: UrgencyColor;
+          autoDeleteMins?: number | null;
+          priorityOrder?: number;
         };
       }) => {
         const store = getStore();
-        const createdAt = nextTimestamp();
         const created: UrgencyRule = {
           id: randomUUID(),
           userId: args.data.userId,
-          name: args.data.name,
-          matchField: args.data.matchField,
-          matchValue: args.data.matchValue,
+          matchSender: args.data.matchSender ?? null,
+          matchKeyword: args.data.matchKeyword ?? null,
           color: args.data.color,
-          priority: args.data.priority ?? 100,
-          ttlSeconds: args.data.ttlSeconds ?? 86400,
-          active: args.data.active ?? true,
-          createdAt,
-          updatedAt: createdAt,
+          autoDeleteMins: args.data.autoDeleteMins ?? null,
+          priorityOrder: args.data.priorityOrder ?? 10,
         };
         store.urgencyRules.set(created.id, created);
         return cloneUrgencyRule(created);
@@ -1024,15 +1057,12 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
         return found ? cloneUrgencyRule(found) : null;
       },
       findMany: async (args: {
-        where?: { userId?: string; active?: boolean };
+        where?: { userId?: string };
         orderBy?: Array<Record<string, 'asc' | 'desc'>>;
       }) => {
         const store = getStore();
         const rows = [...store.urgencyRules.values()].filter((rule) => {
           if (args.where?.userId !== undefined && rule.userId !== args.where.userId) {
-            return false;
-          }
-          if (args.where?.active !== undefined && rule.active !== args.where.active) {
             return false;
           }
           return true;
@@ -1047,24 +1077,26 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
         }
         const updated: UrgencyRule = {
           ...existing,
-          name: typeof args.data['name'] === 'string' ? args.data['name'] : existing.name,
-          matchField:
-            typeof args.data['matchField'] === 'string'
-              ? (args.data['matchField'] as UrgencyMatchField)
-              : existing.matchField,
-          matchValue:
-            typeof args.data['matchValue'] === 'string'
-              ? args.data['matchValue']
-              : existing.matchValue,
-          color: typeof args.data['color'] === 'string' ? args.data['color'] : existing.color,
-          priority:
-            typeof args.data['priority'] === 'number' ? args.data['priority'] : existing.priority,
-          ttlSeconds:
-            typeof args.data['ttlSeconds'] === 'number'
-              ? args.data['ttlSeconds']
-              : existing.ttlSeconds,
-          active: typeof args.data['active'] === 'boolean' ? args.data['active'] : existing.active,
-          updatedAt: nextTimestamp(),
+          matchSender:
+            args.data['matchSender'] === null || typeof args.data['matchSender'] === 'string'
+              ? (args.data['matchSender'] as string | null)
+              : existing.matchSender,
+          matchKeyword:
+            args.data['matchKeyword'] === null || typeof args.data['matchKeyword'] === 'string'
+              ? (args.data['matchKeyword'] as string | null)
+              : existing.matchKeyword,
+          color:
+            typeof args.data['color'] === 'string'
+              ? (args.data['color'] as UrgencyColor)
+              : existing.color,
+          autoDeleteMins:
+            args.data['autoDeleteMins'] === null || typeof args.data['autoDeleteMins'] === 'number'
+              ? (args.data['autoDeleteMins'] as number | null)
+              : existing.autoDeleteMins,
+          priorityOrder:
+            typeof args.data['priorityOrder'] === 'number'
+              ? args.data['priorityOrder']
+              : existing.priorityOrder,
         };
         store.urgencyRules.set(updated.id, updated);
         return cloneUrgencyRule(updated);
@@ -1076,11 +1108,6 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
           throw notFoundError();
         }
         store.urgencyRules.delete(args.where.id);
-        for (const message of store.interceptedMessages.values()) {
-          if (message.urgencyRuleId === existing.id) {
-            store.interceptedMessages.set(message.id, { ...message, urgencyRuleId: null });
-          }
-        }
         return cloneUrgencyRule(existing);
       },
     },
@@ -1088,9 +1115,9 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       findUnique: async (args: {
         where: {
           id?: string;
-          connectedAccountId_providerMessageId?: {
-            connectedAccountId: string;
-            providerMessageId: string;
+          channel_externalId?: {
+            channel: ChannelType;
+            externalId: string;
           };
         };
       }) => {
@@ -1099,13 +1126,10 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
           const found = store.interceptedMessages.get(args.where.id);
           return found ? cloneInterceptedMessage(found) : null;
         }
-        const compound = args.where.connectedAccountId_providerMessageId;
+        const compound = args.where.channel_externalId;
         if (compound !== undefined) {
           for (const message of store.interceptedMessages.values()) {
-            if (
-              message.connectedAccountId === compound.connectedAccountId &&
-              message.providerMessageId === compound.providerMessageId
-            ) {
+            if (message.channel === compound.channel && message.externalId === compound.externalId) {
               return cloneInterceptedMessage(message);
             }
           }
@@ -1115,9 +1139,9 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       findMany: async (args: {
         where?: {
           userId?: string;
-          connectedAccountId?: string;
-          channel?: InterceptedMessageChannel;
+          channel?: ChannelType;
           expiresAt?: unknown;
+          OR?: Array<{ expiresAt?: unknown }>;
         };
         orderBy?: Array<Record<string, 'asc' | 'desc'>>;
         cursor?: { id: string };
@@ -1129,17 +1153,19 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
           if (args.where?.userId !== undefined && message.userId !== args.where.userId) {
             return false;
           }
-          if (
-            args.where?.connectedAccountId !== undefined &&
-            message.connectedAccountId !== args.where.connectedAccountId
-          ) {
-            return false;
-          }
           if (args.where?.channel !== undefined && message.channel !== args.where.channel) {
             return false;
           }
           if (!matchesDateFilter(message.expiresAt, args.where?.expiresAt)) {
             return false;
+          }
+          if (args.where?.OR !== undefined) {
+            const matched = args.where.OR.some((clause) =>
+              matchesDateFilter(message.expiresAt, clause.expiresAt),
+            );
+            if (!matched) {
+              return false;
+            }
           }
           return true;
         });
@@ -1161,55 +1187,44 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       create: async (args: {
         data: {
           userId: string;
-          connectedAccountId: string;
-          urgencyRuleId?: string | null;
-          channel: InterceptedMessageChannel;
-          providerMessageId: string;
+          channel: ChannelType;
+          externalId: string;
           sender: string;
           subject?: string | null;
-          body: string;
-          urgencyColor?: string;
-          receivedAt: Date;
-          expiresAt: Date;
+          snippet: string;
+          color?: UrgencyColor;
+          receivedAt?: Date;
+          expiresAt?: Date | null;
         };
       }) => {
         const store = getStore();
         for (const message of store.interceptedMessages.values()) {
-          if (
-            message.connectedAccountId === args.data.connectedAccountId &&
-            message.providerMessageId === args.data.providerMessageId
-          ) {
+          if (message.channel === args.data.channel && message.externalId === args.data.externalId) {
             throw uniqueConstraintError();
           }
         }
         const created: InterceptedMessage = {
           id: randomUUID(),
           userId: args.data.userId,
-          connectedAccountId: args.data.connectedAccountId,
-          urgencyRuleId: args.data.urgencyRuleId ?? null,
           channel: args.data.channel,
-          providerMessageId: args.data.providerMessageId,
+          externalId: args.data.externalId,
           sender: args.data.sender,
           subject: args.data.subject ?? null,
-          body: args.data.body,
-          urgencyColor: args.data.urgencyColor ?? '#6B7280',
-          receivedAt: args.data.receivedAt,
-          expiresAt: args.data.expiresAt,
-          createdAt: nextTimestamp(),
+          snippet: args.data.snippet,
+          color: args.data.color ?? UrgencyColor.BLUE,
+          receivedAt: args.data.receivedAt ?? nextTimestamp(),
+          expiresAt: args.data.expiresAt === undefined ? null : args.data.expiresAt,
         };
         store.interceptedMessages.set(created.id, created);
         return cloneInterceptedMessage(created);
       },
       deleteMany: async (args: {
-        where?: { connectedAccountId?: string; expiresAt?: unknown; userId?: string };
+        where?: { channel?: ChannelType; expiresAt?: unknown; userId?: string };
       }) => {
         const store = getStore();
         let count = 0;
         for (const [id, message] of [...store.interceptedMessages.entries()]) {
-          if (
-            args.where?.connectedAccountId !== undefined &&
-            message.connectedAccountId !== args.where.connectedAccountId
-          ) {
+          if (args.where?.channel !== undefined && message.channel !== args.where.channel) {
             continue;
           }
           if (args.where?.userId !== undefined && message.userId !== args.where.userId) {
@@ -1338,29 +1353,27 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       const account: ConnectedAccount = {
         id: overrides.id ?? randomUUID(),
         userId: overrides.userId,
-        provider: overrides.provider,
-        externalAccountId: overrides.externalAccountId,
-        webhookClientState: overrides.webhookClientState ?? null,
-        active: overrides.active ?? true,
+        channel: overrides.channel,
+        address: overrides.address,
+        accessTokenEnc: overrides.accessTokenEnc ?? null,
+        refreshTokenEnc: overrides.refreshTokenEnc ?? null,
+        watchHistoryId: overrides.watchHistoryId ?? null,
+        subscriptionId: overrides.subscriptionId ?? null,
+        watchExpiresAt: overrides.watchExpiresAt ?? null,
         createdAt: overrides.createdAt ?? nextTimestamp(),
       };
       state.connectedAccounts.set(account.id, account);
       return cloneConnectedAccount(account);
     },
     seedUrgencyRule: (overrides) => {
-      const createdAt = overrides.createdAt ?? nextTimestamp();
       const rule: UrgencyRule = {
         id: overrides.id ?? randomUUID(),
         userId: overrides.userId,
-        name: overrides.name ?? 'Urgent color',
-        matchField: overrides.matchField ?? UrgencyMatchField.KEYWORD,
-        matchValue: overrides.matchValue ?? 'urgent',
-        color: overrides.color ?? '#EF4444',
-        priority: overrides.priority ?? 100,
-        ttlSeconds: overrides.ttlSeconds ?? 86400,
-        active: overrides.active ?? true,
-        createdAt,
-        updatedAt: overrides.updatedAt ?? createdAt,
+        matchSender: overrides.matchSender ?? null,
+        matchKeyword: overrides.matchKeyword ?? 'urgent',
+        color: overrides.color ?? UrgencyColor.RED,
+        autoDeleteMins: overrides.autoDeleteMins === undefined ? null : overrides.autoDeleteMins,
+        priorityOrder: overrides.priorityOrder ?? 10,
       };
       state.urgencyRules.set(rule.id, rule);
       return cloneUrgencyRule(rule);
@@ -1370,17 +1383,17 @@ export function createMockPrisma(baseNow: () => Date = () => new Date()): MockPr
       const message: InterceptedMessage = {
         id: overrides.id ?? randomUUID(),
         userId: overrides.userId,
-        connectedAccountId: overrides.connectedAccountId,
-        urgencyRuleId: overrides.urgencyRuleId ?? null,
-        channel: overrides.channel ?? InterceptedMessageChannel.SMS,
-        providerMessageId: overrides.providerMessageId ?? `msg-${randomUUID()}`,
+        channel: overrides.channel ?? ChannelType.SMS_TWILIO,
+        externalId: overrides.externalId ?? `msg-${randomUUID()}`,
         sender: overrides.sender ?? '+15550001111',
         subject: overrides.subject ?? null,
-        body: overrides.body ?? 'Hello',
-        urgencyColor: overrides.urgencyColor ?? '#6B7280',
+        snippet: overrides.snippet ?? 'Hello',
+        color: overrides.color ?? UrgencyColor.BLUE,
         receivedAt,
-        expiresAt: overrides.expiresAt ?? new Date(receivedAt.getTime() + 86_400_000),
-        createdAt: overrides.createdAt ?? receivedAt,
+        expiresAt:
+          overrides.expiresAt === undefined
+            ? new Date(receivedAt.getTime() + 86_400_000)
+            : overrides.expiresAt,
       };
       state.interceptedMessages.set(message.id, message);
       return cloneInterceptedMessage(message);

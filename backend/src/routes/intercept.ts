@@ -1,9 +1,8 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {
-  ConnectedAccountProvider,
-  InterceptedMessageChannel,
+  ChannelType,
   Prisma,
-  UrgencyMatchField,
+  UrgencyColor,
   type ConnectedAccount,
   type InterceptedMessage,
   type PrismaClient,
@@ -17,26 +16,22 @@ import {
   serializeInterceptedMessage,
   serializeUrgencyRule,
 } from '../lib/serializers.js';
+import { encryptSecret, TokenEncryptionError } from '../lib/tokenCrypto.js';
 import { emptyQuerySchema, parseInput, uuidSchema } from '../lib/validation.js';
 import type { RouteContext } from './context.js';
 
 export const EXPIRY_SWEEP_INTERVAL_MS = 60_000;
-export const DEFAULT_MESSAGE_TTL_SECONDS = 86_400;
-export const DEFAULT_URGENCY_COLOR = '#6B7280';
+export const DEFAULT_BLUE_AUTO_DELETE_MINS = 60;
+export const DEFAULT_URGENCY_COLOR = UrgencyColor.BLUE;
 
-const MIN_TTL_SECONDS = 60;
-const MAX_TTL_SECONDS = 30 * 24 * 60 * 60;
-const MIN_PRIORITY = 1;
-const MAX_PRIORITY = 1_000;
+const MIN_AUTO_DELETE_MINS = 1;
+const MAX_AUTO_DELETE_MINS = 30 * 24 * 60;
+const MIN_PRIORITY_ORDER = 1;
+const MAX_PRIORITY_ORDER = 1_000;
 
-const hexColorSchema = z
-  .string()
-  .trim()
-  .regex(/^#[0-9A-Fa-f]{6}$/, 'color must be a #RRGGBB hex value');
-
-const matchFieldSchema = z.nativeEnum(UrgencyMatchField);
-const channelSchema = z.nativeEnum(InterceptedMessageChannel);
-const providerSchema = z.nativeEnum(ConnectedAccountProvider);
+const channelSchema = z.nativeEnum(ChannelType);
+const urgencyColorSchema = z.nativeEnum(UrgencyColor);
+const isoDateTimeSchema = z.string().datetime({ offset: true });
 
 const ruleIdParamsSchema = z
   .object({
@@ -53,41 +48,48 @@ const accountIdParamsSchema = z
 const listRulesQuerySchema = z
   .object({
     userId: uuidSchema,
-    active: z
-      .enum(['true', 'false'])
-      .optional()
-      .transform((value) => (value === undefined ? undefined : value === 'true')),
   })
   .strict();
+
+const optionalMatchSchema = z.string().trim().min(1).max(200).nullable().optional();
+
+const autoDeleteMinsSchema = z
+  .number()
+  .int()
+  .min(MIN_AUTO_DELETE_MINS)
+  .max(MAX_AUTO_DELETE_MINS)
+  .nullable();
 
 const createRuleBodySchema = z
   .object({
     userId: uuidSchema,
-    name: z.string().trim().min(1).max(80),
-    matchField: matchFieldSchema,
-    matchValue: z.string().trim().min(1).max(200),
-    color: hexColorSchema,
-    priority: z.number().int().min(MIN_PRIORITY).max(MAX_PRIORITY).optional().default(100),
-    ttlSeconds: z
+    matchSender: optionalMatchSchema,
+    matchKeyword: optionalMatchSchema,
+    color: urgencyColorSchema,
+    autoDeleteMins: autoDeleteMinsSchema.optional(),
+    priorityOrder: z
       .number()
       .int()
-      .min(MIN_TTL_SECONDS)
-      .max(MAX_TTL_SECONDS)
+      .min(MIN_PRIORITY_ORDER)
+      .max(MAX_PRIORITY_ORDER)
       .optional()
-      .default(DEFAULT_MESSAGE_TTL_SECONDS),
-    active: z.boolean().optional().default(true),
+      .default(10),
   })
-  .strict();
+  .strict()
+  .refine(
+    (data) =>
+      (data.matchSender !== undefined && data.matchSender !== null) ||
+      (data.matchKeyword !== undefined && data.matchKeyword !== null),
+    { message: 'At least one of matchSender or matchKeyword is required' },
+  );
 
 const updateRuleBodySchema = z
   .object({
-    name: z.string().trim().min(1).max(80).optional(),
-    matchField: matchFieldSchema.optional(),
-    matchValue: z.string().trim().min(1).max(200).optional(),
-    color: hexColorSchema.optional(),
-    priority: z.number().int().min(MIN_PRIORITY).max(MAX_PRIORITY).optional(),
-    ttlSeconds: z.number().int().min(MIN_TTL_SECONDS).max(MAX_TTL_SECONDS).optional(),
-    active: z.boolean().optional(),
+    matchSender: optionalMatchSchema,
+    matchKeyword: optionalMatchSchema,
+    color: urgencyColorSchema.optional(),
+    autoDeleteMins: autoDeleteMinsSchema.optional(),
+    priorityOrder: z.number().int().min(MIN_PRIORITY_ORDER).max(MAX_PRIORITY_ORDER).optional(),
   })
   .strict()
   .refine((data) => Object.keys(data).length > 0, {
@@ -103,9 +105,13 @@ const listAccountsQuerySchema = z
 const connectAccountBodySchema = z
   .object({
     userId: uuidSchema,
-    provider: providerSchema,
-    externalAccountId: z.string().trim().min(3).max(255),
-    webhookClientState: z.string().trim().min(8).max(128).optional(),
+    channel: channelSchema,
+    address: z.string().trim().min(3).max(255),
+    accessToken: z.string().trim().min(1).max(8_192).optional(),
+    refreshToken: z.string().trim().min(1).max(8_192).optional(),
+    watchHistoryId: z.string().trim().min(1).max(128).optional(),
+    subscriptionId: z.string().trim().min(1).max(128).optional(),
+    watchExpiresAt: isoDateTimeSchema.optional(),
   })
   .strict();
 
@@ -187,6 +193,7 @@ const outlookNotificationSchema = z
     from: z.string().trim().min(1).max(255).optional(),
     subject: z.string().max(500).optional(),
     body: z.string().max(8_000).optional(),
+    snippet: z.string().max(4_000).optional(),
     mailbox: z.string().trim().email().max(255).optional(),
   })
   .strip();
@@ -238,14 +245,18 @@ export function normalizePhoneNumber(value: string): string {
   return hasPlus ? `+${digits}` : digits;
 }
 
-export function normalizeExternalAccountId(
-  provider: ConnectedAccountProvider,
-  value: string,
-): string {
-  if (provider === ConnectedAccountProvider.TWILIO_SMS) {
+export function normalizeAccountAddress(channel: ChannelType, value: string): string {
+  if (channel === ChannelType.SMS_TWILIO) {
     return normalizePhoneNumber(value);
   }
   return value.trim().toLowerCase();
+}
+
+export function defaultAutoDeleteMins(color: UrgencyColor): number | null {
+  if (color === UrgencyColor.BLUE) {
+    return DEFAULT_BLUE_AUTO_DELETE_MINS;
+  }
+  return null;
 }
 
 function decodeBase64Utf8(value: string): string {
@@ -339,38 +350,60 @@ function verifyGmailPushToken(
   return secretsEqual(expectedToken, provided);
 }
 
+function encryptOptionalToken(
+  plaintext: string | undefined,
+  encryptionKey: string | undefined,
+): string | null | undefined {
+  if (plaintext === undefined) {
+    return undefined;
+  }
+  if (encryptionKey === undefined) {
+    throw badRequest(
+      'TOKEN_ENCRYPTION_KEY is required to store OAuth tokens',
+      'TOKEN_ENCRYPTION_KEY_REQUIRED',
+    );
+  }
+  try {
+    return encryptSecret(plaintext, encryptionKey);
+  } catch (error) {
+    if (error instanceof TokenEncryptionError) {
+      throw badRequest(error.message, 'TOKEN_ENCRYPTION_KEY_INVALID');
+    }
+    throw error;
+  }
+}
+
 export function ruleMatchesMessage(
-  rule: Pick<UrgencyRule, 'matchField' | 'matchValue'>,
-  message: { sender: string; subject: string | null; body: string },
+  rule: Pick<UrgencyRule, 'matchSender' | 'matchKeyword'>,
+  message: { sender: string; subject: string | null; snippet: string },
 ): boolean {
-  const needle = rule.matchValue.trim().toLowerCase();
-  if (needle.length === 0) {
+  const senderNeedle = rule.matchSender?.trim().toLowerCase() ?? '';
+  const keywordNeedle = rule.matchKeyword?.trim().toLowerCase() ?? '';
+  if (senderNeedle.length === 0 && keywordNeedle.length === 0) {
     return false;
   }
+
   const sender = message.sender.toLowerCase();
   const subject = (message.subject ?? '').toLowerCase();
-  const body = message.body.toLowerCase();
-  switch (rule.matchField) {
-    case UrgencyMatchField.SENDER:
-      return sender.includes(needle);
-    case UrgencyMatchField.SUBJECT:
-      return subject.includes(needle);
-    case UrgencyMatchField.BODY:
-      return body.includes(needle);
-    case UrgencyMatchField.KEYWORD:
-      return sender.includes(needle) || subject.includes(needle) || body.includes(needle);
-    default: {
-      const exhaustive: never = rule.matchField;
-      return exhaustive;
+  const snippet = message.snippet.toLowerCase();
+
+  if (senderNeedle.length > 0 && !sender.includes(senderNeedle)) {
+    return false;
+  }
+  if (keywordNeedle.length > 0) {
+    const haystack = `${sender} ${subject} ${snippet}`;
+    if (!haystack.includes(keywordNeedle)) {
+      return false;
     }
   }
+  return true;
 }
 
 function selectMatchingRule(
   rules: UrgencyRule[],
-  message: { sender: string; subject: string | null; body: string },
+  message: { sender: string; subject: string | null; snippet: string },
 ): UrgencyRule | undefined {
-  return rules.find((rule) => rule.active && ruleMatchesMessage(rule, message));
+  return rules.find((rule) => ruleMatchesMessage(rule, message));
 }
 
 async function requireUser(prisma: PrismaClient, userId: string): Promise<void> {
@@ -385,17 +418,23 @@ async function requireUser(prisma: PrismaClient, userId: string): Promise<void> 
 
 interface PersistInterceptedMessageInput {
   account: ConnectedAccount;
-  channel: InterceptedMessageChannel;
-  providerMessageId: string;
+  externalId: string;
   sender: string;
   subject: string | null;
-  body: string;
+  snippet: string;
   receivedAt: Date;
 }
 
 interface PersistInterceptedMessageResult {
   message: InterceptedMessage;
   idempotent: boolean;
+}
+
+function computeExpiresAt(receivedAt: Date, autoDeleteMins: number | null): Date | null {
+  if (autoDeleteMins === null) {
+    return null;
+  }
+  return new Date(receivedAt.getTime() + autoDeleteMins * 60_000);
 }
 
 async function persistInterceptedMessage(
@@ -405,9 +444,9 @@ async function persistInterceptedMessage(
   return prisma.$transaction(async (tx) => {
     const existing = await tx.interceptedMessage.findUnique({
       where: {
-        connectedAccountId_providerMessageId: {
-          connectedAccountId: input.account.id,
-          providerMessageId: input.providerMessageId,
+        channel_externalId: {
+          channel: input.account.channel,
+          externalId: input.externalId,
         },
       },
     });
@@ -416,29 +455,29 @@ async function persistInterceptedMessage(
     }
 
     const rules = await tx.urgencyRule.findMany({
-      where: { userId: input.account.userId, active: true },
-      orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }],
+      where: { userId: input.account.userId },
+      orderBy: [{ priorityOrder: 'asc' }, { id: 'asc' }],
     });
     const matched = selectMatchingRule(rules, {
       sender: input.sender,
       subject: input.subject,
-      body: input.body,
+      snippet: input.snippet,
     });
-    const ttlSeconds = matched?.ttlSeconds ?? DEFAULT_MESSAGE_TTL_SECONDS;
-    const expiresAt = new Date(input.receivedAt.getTime() + ttlSeconds * 1000);
+    const color = matched?.color ?? DEFAULT_URGENCY_COLOR;
+    const autoDeleteMins =
+      matched === undefined ? DEFAULT_BLUE_AUTO_DELETE_MINS : matched.autoDeleteMins;
+    const expiresAt = computeExpiresAt(input.receivedAt, autoDeleteMins);
 
     try {
       const created = await tx.interceptedMessage.create({
         data: {
           userId: input.account.userId,
-          connectedAccountId: input.account.id,
-          urgencyRuleId: matched?.id ?? null,
-          channel: input.channel,
-          providerMessageId: input.providerMessageId,
+          channel: input.account.channel,
+          externalId: input.externalId,
           sender: input.sender,
           subject: input.subject,
-          body: input.body,
-          urgencyColor: matched?.color ?? DEFAULT_URGENCY_COLOR,
+          snippet: input.snippet,
+          color,
           receivedAt: input.receivedAt,
           expiresAt,
         },
@@ -448,9 +487,9 @@ async function persistInterceptedMessage(
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         const raced = await tx.interceptedMessage.findUnique({
           where: {
-            connectedAccountId_providerMessageId: {
-              connectedAccountId: input.account.id,
-              providerMessageId: input.providerMessageId,
+            channel_externalId: {
+              channel: input.account.channel,
+              externalId: input.externalId,
             },
           },
         });
@@ -463,33 +502,19 @@ async function persistInterceptedMessage(
   });
 }
 
-async function findActiveAccount(
+async function findConnectedAccount(
   prisma: PrismaClient,
-  provider: ConnectedAccountProvider,
-  externalAccountId: string,
+  channel: ChannelType,
+  address: string,
 ): Promise<ConnectedAccount | null> {
-  const account = await prisma.connectedAccount.findUnique({
+  return prisma.connectedAccount.findUnique({
     where: {
-      provider_externalAccountId: {
-        provider,
-        externalAccountId,
+      channel_address: {
+        channel,
+        address,
       },
     },
   });
-  if (!account || !account.active) {
-    return null;
-  }
-  return account;
-}
-
-function expectedOutlookClientState(
-  account: ConnectedAccount,
-  fallback: string | undefined,
-): string | undefined {
-  if (account.webhookClientState !== null && account.webhookClientState.length > 0) {
-    return account.webhookClientState;
-  }
-  return fallback;
 }
 
 function sendOutlookValidation(reply: FastifyReply, validationToken: string) {
@@ -577,22 +602,31 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
     const body = parseInput(connectAccountBodySchema, request.body);
 
     if (
-      body.provider === ConnectedAccountProvider.OUTLOOK &&
-      body.webhookClientState === undefined &&
+      body.channel === ChannelType.EMAIL_OUTLOOK &&
       ctx.env.OUTLOOK_WEBHOOK_CLIENT_STATE === undefined
     ) {
       throw badRequest(
-        'Outlook accounts require webhookClientState',
+        'Outlook accounts require OUTLOOK_WEBHOOK_CLIENT_STATE',
         'OUTLOOK_CLIENT_STATE_REQUIRED',
       );
     }
 
-    const externalAccountId = normalizeExternalAccountId(body.provider, body.externalAccountId);
-    const webhookClientState =
-      body.webhookClientState ??
-      (body.provider === ConnectedAccountProvider.OUTLOOK
-        ? (ctx.env.OUTLOOK_WEBHOOK_CLIENT_STATE ?? null)
-        : null);
+    if (
+      body.channel !== ChannelType.SMS_TWILIO &&
+      (body.accessToken !== undefined || body.refreshToken !== undefined) &&
+      ctx.env.TOKEN_ENCRYPTION_KEY === undefined
+    ) {
+      throw badRequest(
+        'TOKEN_ENCRYPTION_KEY is required to store OAuth tokens',
+        'TOKEN_ENCRYPTION_KEY_REQUIRED',
+      );
+    }
+
+    const address = normalizeAccountAddress(body.channel, body.address);
+    const accessTokenEnc = encryptOptionalToken(body.accessToken, ctx.env.TOKEN_ENCRYPTION_KEY);
+    const refreshTokenEnc = encryptOptionalToken(body.refreshToken, ctx.env.TOKEN_ENCRYPTION_KEY);
+    const watchExpiresAt =
+      body.watchExpiresAt !== undefined ? new Date(body.watchExpiresAt) : undefined;
 
     const account = await ctx.prisma.$transaction(async (tx) => {
       const user = await tx.user.findUnique({
@@ -605,22 +639,28 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
 
       return tx.connectedAccount.upsert({
         where: {
-          provider_externalAccountId: {
-            provider: body.provider,
-            externalAccountId,
+          channel_address: {
+            channel: body.channel,
+            address,
           },
         },
         create: {
           userId: body.userId,
-          provider: body.provider,
-          externalAccountId,
-          webhookClientState,
-          active: true,
+          channel: body.channel,
+          address,
+          accessTokenEnc: accessTokenEnc ?? null,
+          refreshTokenEnc: refreshTokenEnc ?? null,
+          watchHistoryId: body.watchHistoryId ?? null,
+          subscriptionId: body.subscriptionId ?? null,
+          watchExpiresAt: watchExpiresAt ?? null,
         },
         update: {
           userId: body.userId,
-          webhookClientState,
-          active: true,
+          ...(accessTokenEnc !== undefined ? { accessTokenEnc } : {}),
+          ...(refreshTokenEnc !== undefined ? { refreshTokenEnc } : {}),
+          ...(body.watchHistoryId !== undefined ? { watchHistoryId: body.watchHistoryId } : {}),
+          ...(body.subscriptionId !== undefined ? { subscriptionId: body.subscriptionId } : {}),
+          ...(watchExpiresAt !== undefined ? { watchExpiresAt } : {}),
         },
       });
     });
@@ -656,7 +696,7 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
         throw notFound('Connected account not found', 'CONNECTED_ACCOUNT_NOT_FOUND');
       }
       await tx.interceptedMessage.deleteMany({
-        where: { connectedAccountId: existing.id },
+        where: { userId: existing.userId, channel: existing.channel },
       });
       await tx.connectedAccount.delete({
         where: { id: existing.id },
@@ -675,16 +715,17 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
     const body = parseInput(createRuleBodySchema, request.body);
     await requireUser(ctx.prisma, body.userId);
 
+    const autoDeleteMins =
+      body.autoDeleteMins !== undefined ? body.autoDeleteMins : defaultAutoDeleteMins(body.color);
+
     const rule = await ctx.prisma.urgencyRule.create({
       data: {
         userId: body.userId,
-        name: body.name,
-        matchField: body.matchField,
-        matchValue: body.matchValue,
+        matchSender: body.matchSender ?? null,
+        matchKeyword: body.matchKeyword ?? null,
         color: body.color,
-        priority: body.priority,
-        ttlSeconds: body.ttlSeconds,
-        active: body.active,
+        autoDeleteMins,
+        priorityOrder: body.priorityOrder,
       },
     });
 
@@ -696,11 +737,8 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
     await requireUser(ctx.prisma, query.userId);
 
     const rules = await ctx.prisma.urgencyRule.findMany({
-      where: {
-        userId: query.userId,
-        ...(query.active !== undefined ? { active: query.active } : {}),
-      },
-      orderBy: [{ priority: 'asc' }, { createdAt: 'asc' }],
+      where: { userId: query.userId },
+      orderBy: [{ priorityOrder: 'asc' }, { id: 'asc' }],
     });
 
     return reply.code(200).send({
@@ -736,27 +774,35 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
       throw notFound('Urgency rule not found', 'URGENCY_RULE_NOT_FOUND');
     }
 
+    const nextMatchSender =
+      body.matchSender !== undefined ? body.matchSender : existing.matchSender;
+    const nextMatchKeyword =
+      body.matchKeyword !== undefined ? body.matchKeyword : existing.matchKeyword;
+    if (
+      (nextMatchSender === null || nextMatchSender.length === 0) &&
+      (nextMatchKeyword === null || nextMatchKeyword.length === 0)
+    ) {
+      throw badRequest(
+        'At least one of matchSender or matchKeyword is required',
+        'VALIDATION_ERROR',
+      );
+    }
+
     const data: Prisma.UrgencyRuleUpdateInput = {};
-    if (body.name !== undefined) {
-      data.name = body.name;
+    if (body.matchSender !== undefined) {
+      data.matchSender = body.matchSender;
     }
-    if (body.matchField !== undefined) {
-      data.matchField = body.matchField;
-    }
-    if (body.matchValue !== undefined) {
-      data.matchValue = body.matchValue;
+    if (body.matchKeyword !== undefined) {
+      data.matchKeyword = body.matchKeyword;
     }
     if (body.color !== undefined) {
       data.color = body.color;
     }
-    if (body.priority !== undefined) {
-      data.priority = body.priority;
+    if (body.autoDeleteMins !== undefined) {
+      data.autoDeleteMins = body.autoDeleteMins;
     }
-    if (body.ttlSeconds !== undefined) {
-      data.ttlSeconds = body.ttlSeconds;
-    }
-    if (body.active !== undefined) {
-      data.active = body.active;
+    if (body.priorityOrder !== undefined) {
+      data.priorityOrder = body.priorityOrder;
     }
 
     const updated = await ctx.prisma.urgencyRule.update({
@@ -796,8 +842,8 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
     const rows = await ctx.prisma.interceptedMessage.findMany({
       where: {
         userId: query.userId,
-        expiresAt: { gt: now },
         ...(query.channel !== undefined ? { channel: query.channel } : {}),
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
       },
       orderBy: [{ receivedAt: 'desc' }, { id: 'desc' }],
       take: query.limit + 1,
@@ -827,22 +873,17 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
 
     const body = parseInput(twilioSmsBodySchema, request.body);
     const to = normalizePhoneNumber(body.To);
-    const account = await findActiveAccount(
-      ctx.prisma,
-      ConnectedAccountProvider.TWILIO_SMS,
-      to,
-    );
+    const account = await findConnectedAccount(ctx.prisma, ChannelType.SMS_TWILIO, to);
     if (!account) {
       return reply.code(200).type('text/xml; charset=utf-8').send('<Response></Response>');
     }
 
     const persisted = await persistInterceptedMessage(ctx.prisma, {
       account,
-      channel: InterceptedMessageChannel.SMS,
-      providerMessageId: body.MessageSid,
+      externalId: body.MessageSid,
       sender: normalizePhoneNumber(body.From),
       subject: null,
-      body: body.Body,
+      snippet: body.Body,
       receivedAt: ctx.now(),
     });
 
@@ -868,36 +909,38 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
     const body = parseInput(gmailPubSubBodySchema, request.body);
     const pushData = parseGmailPushData(body.message.data);
     const mailbox = pushData.emailAddress.trim().toLowerCase();
-    const account = await findActiveAccount(
-      ctx.prisma,
-      ConnectedAccountProvider.GMAIL,
-      mailbox,
-    );
+    const account = await findConnectedAccount(ctx.prisma, ChannelType.EMAIL_GMAIL, mailbox);
     if (!account) {
       return reply.code(204).send();
     }
 
-    const providerMessageId =
+    if (pushData.historyId !== undefined) {
+      await ctx.prisma.connectedAccount.update({
+        where: { id: account.id },
+        data: { watchHistoryId: String(pushData.historyId) },
+      });
+    }
+
+    const externalId =
       pushData.id ??
       body.message.messageId ??
       body.message.message_id ??
       (pushData.historyId !== undefined ? `history:${String(pushData.historyId)}` : mailbox);
     const sender = pushData.from?.trim() ?? mailbox;
     const subject = pushData.subject?.trim() || 'Gmail mailbox update';
-    const text =
-      pushData.body?.trim() ||
+    const snippet =
       pushData.snippet?.trim() ||
+      pushData.body?.trim() ||
       (pushData.historyId !== undefined
         ? `Gmail history ${String(pushData.historyId)}`
         : 'Gmail mailbox update');
 
     const persisted = await persistInterceptedMessage(ctx.prisma, {
       account,
-      channel: InterceptedMessageChannel.EMAIL,
-      providerMessageId,
+      externalId,
       sender,
       subject,
-      body: text,
+      snippet,
       receivedAt: ctx.now(),
     });
 
@@ -915,7 +958,10 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
     }
 
     if (request.method === 'GET') {
-      throw badRequest('Outlook validationToken is required for subscription handshake', 'VALIDATION_TOKEN_REQUIRED');
+      throw badRequest(
+        'Outlook validationToken is required for subscription handshake',
+        'VALIDATION_TOKEN_REQUIRED',
+      );
     }
 
     const body = parseInput(outlookWebhookBodySchema, request.body);
@@ -926,26 +972,24 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
         notification.mailbox ?? extractEmailFromResource(notification.resource) ?? undefined;
       const account =
         mailbox !== undefined
-          ? await findActiveAccount(ctx.prisma, ConnectedAccountProvider.OUTLOOK, mailbox)
-          : await ctx.prisma.connectedAccount.findFirst({
-              where: {
-                provider: ConnectedAccountProvider.OUTLOOK,
-                active: true,
-                webhookClientState: notification.clientState ?? '',
-              },
-            });
+          ? await findConnectedAccount(ctx.prisma, ChannelType.EMAIL_OUTLOOK, mailbox)
+          : notification.subscriptionId !== undefined
+            ? await ctx.prisma.connectedAccount.findFirst({
+                where: {
+                  channel: ChannelType.EMAIL_OUTLOOK,
+                  subscriptionId: notification.subscriptionId,
+                },
+              })
+            : null;
 
       if (!account) {
         throw unauthorized(
-          'Outlook notification clientState does not match a connected mailbox',
+          'Outlook notification does not match a connected mailbox',
           'INVALID_CLIENT_STATE',
         );
       }
 
-      const expectedState = expectedOutlookClientState(
-        account,
-        ctx.env.OUTLOOK_WEBHOOK_CLIENT_STATE,
-      );
+      const expectedState = ctx.env.OUTLOOK_WEBHOOK_CLIENT_STATE;
       if (expectedState === undefined || notification.clientState === undefined) {
         throw unauthorized('Outlook notification clientState is required', 'INVALID_CLIENT_STATE');
       }
@@ -953,22 +997,32 @@ export function registerInterceptRoutes(app: FastifyInstance, ctx: RouteContext)
         throw unauthorized('Outlook notification clientState mismatch', 'INVALID_CLIENT_STATE');
       }
 
-      const providerMessageId =
+      if (notification.subscriptionId !== undefined) {
+        await ctx.prisma.connectedAccount.update({
+          where: { id: account.id },
+          data: { subscriptionId: notification.subscriptionId },
+        });
+      }
+
+      const externalId =
         notification.resourceData?.id ??
         lastResourceSegment(notification.resource) ??
         notification.subscriptionId ??
-        account.externalAccountId;
-      const sender = notification.from?.trim() ?? account.externalAccountId;
+        account.address;
+      const sender = notification.from?.trim() ?? account.address;
       const subject = notification.subject?.trim() || 'Outlook mailbox update';
-      const text = notification.body?.trim() || notification.resource || 'Outlook mailbox update';
+      const snippet =
+        notification.snippet?.trim() ||
+        notification.body?.trim() ||
+        notification.resource ||
+        'Outlook mailbox update';
 
       const persisted = await persistInterceptedMessage(ctx.prisma, {
         account,
-        channel: InterceptedMessageChannel.EMAIL,
-        providerMessageId,
+        externalId,
         sender,
         subject,
-        body: text,
+        snippet,
         receivedAt: ctx.now(),
       });
       acceptedIds.push(persisted.message.id);

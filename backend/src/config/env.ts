@@ -28,6 +28,7 @@ const envSchema = z.object({
   TWILIO_AUTH_TOKEN: optionalSecretSchema,
   GMAIL_PUBSUB_TOKEN: optionalSecretSchema,
   OUTLOOK_WEBHOOK_CLIENT_STATE: optionalSecretSchema,
+  TOKEN_ENCRYPTION_KEY: optionalSecretSchema,
 });
 
 export type Env = z.infer<typeof envSchema>;
