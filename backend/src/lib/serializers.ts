@@ -104,40 +104,35 @@ export function serializeLedgerEntry(entry: LedgerEntry): SerializedLedgerEntry 
 export interface SerializedConnectedAccount {
   id: string;
   userId: string;
-  provider: ConnectedAccount['provider'];
-  externalAccountId: string;
-  active: boolean;
+  channel: ConnectedAccount['channel'];
+  address: string;
+  watchHistoryId: string | null;
+  subscriptionId: string | null;
+  watchExpiresAt: string | null;
   createdAt: string;
 }
 
 export interface SerializedUrgencyRule {
   id: string;
   userId: string;
-  name: string;
-  matchField: UrgencyRule['matchField'];
-  matchValue: string;
-  color: string;
-  priority: number;
-  ttlSeconds: number;
-  active: boolean;
-  createdAt: string;
-  updatedAt: string;
+  matchSender: string | null;
+  matchKeyword: string | null;
+  color: UrgencyRule['color'];
+  autoDeleteMins: number | null;
+  priorityOrder: number;
 }
 
 export interface SerializedInterceptedMessage {
   id: string;
   userId: string;
-  connectedAccountId: string;
-  urgencyRuleId: string | null;
   channel: InterceptedMessage['channel'];
-  providerMessageId: string;
+  externalId: string;
   sender: string;
   subject: string | null;
-  body: string;
-  urgencyColor: string;
+  snippet: string;
+  color: InterceptedMessage['color'];
+  expiresAt: string | null;
   receivedAt: string;
-  expiresAt: string;
-  createdAt: string;
 }
 
 export function serializePayoutRequest(payout: PayoutRequest): SerializedPayoutRequest {
@@ -158,9 +153,11 @@ export function serializeConnectedAccount(account: ConnectedAccount): Serialized
   return {
     id: account.id,
     userId: account.userId,
-    provider: account.provider,
-    externalAccountId: account.externalAccountId,
-    active: account.active,
+    channel: account.channel,
+    address: account.address,
+    watchHistoryId: account.watchHistoryId,
+    subscriptionId: account.subscriptionId,
+    watchExpiresAt: account.watchExpiresAt?.toISOString() ?? null,
     createdAt: account.createdAt.toISOString(),
   };
 }
@@ -169,15 +166,11 @@ export function serializeUrgencyRule(rule: UrgencyRule): SerializedUrgencyRule {
   return {
     id: rule.id,
     userId: rule.userId,
-    name: rule.name,
-    matchField: rule.matchField,
-    matchValue: rule.matchValue,
+    matchSender: rule.matchSender,
+    matchKeyword: rule.matchKeyword,
     color: rule.color,
-    priority: rule.priority,
-    ttlSeconds: rule.ttlSeconds,
-    active: rule.active,
-    createdAt: rule.createdAt.toISOString(),
-    updatedAt: rule.updatedAt.toISOString(),
+    autoDeleteMins: rule.autoDeleteMins,
+    priorityOrder: rule.priorityOrder,
   };
 }
 
@@ -187,16 +180,13 @@ export function serializeInterceptedMessage(
   return {
     id: message.id,
     userId: message.userId,
-    connectedAccountId: message.connectedAccountId,
-    urgencyRuleId: message.urgencyRuleId,
     channel: message.channel,
-    providerMessageId: message.providerMessageId,
+    externalId: message.externalId,
     sender: message.sender,
     subject: message.subject,
-    body: message.body,
-    urgencyColor: message.urgencyColor,
+    snippet: message.snippet,
+    color: message.color,
+    expiresAt: message.expiresAt?.toISOString() ?? null,
     receivedAt: message.receivedAt.toISOString(),
-    expiresAt: message.expiresAt.toISOString(),
-    createdAt: message.createdAt.toISOString(),
   };
 }

@@ -13,6 +13,7 @@ export function createTestEnv(overrides: Partial<Env> = {}): Env {
     TWILIO_AUTH_TOKEN: undefined,
     GMAIL_PUBSUB_TOKEN: undefined,
     OUTLOOK_WEBHOOK_CLIENT_STATE: undefined,
+    TOKEN_ENCRYPTION_KEY: 'a'.repeat(64),
     ...overrides,
   };
 }
