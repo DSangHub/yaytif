@@ -1,13 +1,20 @@
 import 'dotenv/config';
 import { buildApp } from './app.js';
 import { parseEnv } from './config/env.js';
-import { disconnectPrisma } from './lib/prisma.js';
+import { disconnectPrisma, prisma } from './lib/prisma.js';
+import { startExpirySweeper } from './routes/intercept.js';
 
 export { buildApp, type BuildAppOptions } from './app.js';
+export { startExpirySweeper, sweepExpiredMessages } from './routes/intercept.js';
 
 async function start(): Promise<void> {
   const env = parseEnv();
   const app = await buildApp({ env });
+  const expirySweeper = startExpirySweeper({
+    prisma,
+    now: () => new Date(),
+    log: app.log,
+  });
 
   let shuttingDown = false;
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
@@ -17,6 +24,7 @@ async function start(): Promise<void> {
     shuttingDown = true;
     app.log.info({ signal }, 'Shutting down Yaytif backend server');
     try {
+      expirySweeper.stop();
       await app.close();
       process.exit(0);
     } catch (error) {

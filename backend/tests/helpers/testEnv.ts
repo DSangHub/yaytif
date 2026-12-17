@@ -10,6 +10,9 @@ export function createTestEnv(overrides: Partial<Env> = {}): Env {
     DATABASE_URL: 'postgresql://yaytif:yaytif@localhost:5432/yaytif_test',
     DAILY_ATTENTION_EARNINGS_CAP: '10.000000',
     POSTBACK_SECRET: undefined,
+    TWILIO_AUTH_TOKEN: undefined,
+    GMAIL_PUBSUB_TOKEN: undefined,
+    OUTLOOK_WEBHOOK_CLIENT_STATE: undefined,
     ...overrides,
   };
 }
